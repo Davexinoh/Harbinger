@@ -66,15 +66,17 @@ async function processUser(user, signals, pubKey) {
     const fresh = await getUser(user.chat_id);
     if (!fresh?.engine_active) return;
 
+    // The threshold is checked per market inside findMarket, against
+    // two-sided conviction (0.5 + |composite − 0.5|). Gating here on the raw
+    // composite only ever let bullish setups through.
     const threshold = parseFloat(fresh.threshold) || 0.5;
-    if (signals.composite < threshold) return;
 
     const excluded  = await getOpenEventIds(fresh.chat_id);
     const preferred = fresh.preferred_category && fresh.preferred_category !== "all"
       ? fresh.preferred_category
       : null;
 
-    const match = await findMarket(pubKey, preferred, excluded, true, signals.direction);
+    const match = await findMarket(pubKey, preferred, excluded, true, signals, { threshold });
     if (!match) {
       console.log(`[Engine] ${user.chat_id} — no market (category: ${preferred || "all"})`);
       return;
@@ -94,7 +96,9 @@ async function processUser(user, signals, pubKey) {
       direction:    result.direction,
       amount:       result.amount,
       outcomeLabel: result.outcomeLabel,
-      composite:    signals.composite,
+      composite:    match.evaluation.composite,
+      edge:         result.edge,
+      modelProb:    result.modelProb,
       mode:         result.mode,
       fee:          result.fee,
       fillPrice:    result.fillPrice,

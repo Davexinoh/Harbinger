@@ -7,11 +7,11 @@ import { runBTC15mSignal } from "../signals/index.js";
 import { MIN_TRADE_GAP_MS } from "./engineLoop.js";
 import { isLeader }        from "./leader.js";
 import { isHalted }        from "./killSwitch.js";
+import { evaluateMarket, strategyConfig } from "./strategy.js";
 
 const SNIPER_TICK_MS   = 10_000;
 const FRESH_MAX_PRICE  = 0.58;
 const FRESH_MIN_PRICE  = 0.42;
-const MIN_BTC_SCORE    = 0.56;
 
 const sniped  = new Set();
 let   timer   = null;
@@ -41,6 +41,19 @@ async function fetchBTCMarkets(pubKey) {
 function isFresh(market) {
   const p = market.outcome1Price || 0.5;
   return p >= FRESH_MIN_PRICE && p <= FRESH_MAX_PRICE;
+}
+
+// Pure: which fresh BTC markets the BTC 15m signal alone has edge on, either
+// side. Replaces the old "score ≥ 0.56" gate, which could never fire DOWN
+// because a bearish btc15m score sits below 0.5.
+export function sniperPlan(targets, btcSignal, cfg = strategyConfig()) {
+  const fire = [], skipped = [];
+  for (const { event, market } of targets) {
+    const ev = evaluateMarket(event, market, { btc15m: btcSignal }, cfg, { only: ["btc15m"] });
+    if (ev.ok) fire.push({ event, market, evaluation: ev });
+    else skipped.push(`${market.id}: ${ev.reason}`);
+  }
+  return { fire, skipped };
 }
 
 export function startSniper() {
@@ -87,47 +100,42 @@ async function sniperTick() {
       return;
     }
 
-    const score = btcSignal?.score || 0.5;
-    const dir   = btcSignal?.direction;
-
-    if (score < MIN_BTC_SCORE || !dir) {
-      console.log(`[Sniper] BTC signal weak (${score.toFixed(2)}) — holding`);
+    const cfg = strategyConfig();
+    const { fire, skipped } = sniperPlan(targets, btcSignal, cfg);
+    if (!fire.length) {
+      console.log(`[Sniper] holding — btc15m:${(btcSignal?.score ?? 0.5).toFixed(2)} | ${skipped.join("; ")}`);
       return;
     }
 
     console.log(
-      `[Sniper] ${targets.length} fresh BTC market(s) | btc15m:${score.toFixed(2)} ${dir} | firing`
+      `[Sniper] ${fire.length}/${targets.length} fresh BTC market(s) clear MIN_EDGE | ` +
+      `btc15m:${btcSignal.score.toFixed(2)} ${btcSignal.direction} | firing`
     );
+    // Only the BTC 15m signal ran; nothing else is recorded as if it had.
+    const signals = { btc15m: btcSignal };
 
     for (const user of users) {
-      for (const { event, market } of targets) {
+      for (const { event, market, evaluation } of fire) {
         const excluded = await getOpenEventIds(user.chat_id);
         if (excluded.has(event.id)) continue;
 
         const fresh = await getUser(user.chat_id);
         if (!fresh?.engine_active) continue;
 
+        const threshold = parseFloat(fresh.threshold) || 0.5;
+        if (evaluation.conviction < threshold) continue;
+
         if (!(await claimCooldown(user.chat_id, MIN_TRADE_GAP_MS))) continue;
 
+        const score = evaluation.composite;
         try {
-          const direction = dir === "UP" ? "YES" : "NO";
           const match = {
-            event,
-            market,
-            direction,
-            edge: Math.abs((market.outcome1Price || 0.5) - 0.5),
+            event, market, evaluation,
+            direction: evaluation.direction,
+            edge:      evaluation.edge,
           };
 
-          const signals = {
-            composite: score,
-            direction,
-            btc15m:    btcSignal,
-            crypto:    { score: 0.5, direction: null },
-            sentiment: { score: 0.5, direction: null },
-            pressure:  { score: 0.5, direction: null },
-          };
-
-          const result = await executeTrade(fresh, match, signals);
+          const result = await executeTrade(fresh, match, { ...signals, composite: score });
 
           sniped.add(market.id);
 
@@ -140,10 +148,13 @@ async function sniperTick() {
             mode:         result.mode,
             fee:          result.fee,
             fillPrice:    result.fillPrice,
+            edge:         result.edge,
+            modelProb:    result.modelProb,
           });
 
           console.log(
-            `[Sniper] ${result.mode.toUpperCase()} ${user.chat_id} | ${direction} | p:${market.outcome1Price} | NGN ${result.amount}`
+            `[Sniper] ${result.mode.toUpperCase()} ${user.chat_id} | ${result.direction} | ` +
+            `p=${evaluation.modelProb.toFixed(3)} price=${evaluation.price} edge=${(result.edge ?? evaluation.edge).toFixed(3)} | NGN ${result.amount}`
           );
 
         } catch (err) {

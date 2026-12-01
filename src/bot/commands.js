@@ -3,8 +3,9 @@ import { validateKeys }     from "../bayse/client.js";
 import { runAllSignals }    from "../signals/index.js";
 import {
   upsertUser, getUser, updateUser,
-  getRecentTrades, getPnL,
+  getRecentTrades, getPnL, getSettledPaperTrades,
 } from "../db/database.js";
+import { summarizeEdge, formatEdgeReport } from "../engine/edgeReport.js";
 import { getEngineStatus }  from "../engine/engineLoop.js";
 import { isHalted, setHalted, isAdmin } from "../engine/killSwitch.js";
 import { riskConfig }       from "../engine/riskGuard.js";
@@ -480,6 +481,19 @@ export function registerCommands(bot) {
       ? `Database switch cleared, but KILL_SWITCH is set in the environment.\nTrading stays halted until it's removed.`
       : `HARBINGER  //  resumed\n\nKill switch OFF. Users with the engine on will trade again.`
     );
+  });
+
+  // /edge — operator only. Hit-rate, break-even, edge at entry and realised
+  // EV per ₦100 for settled paper trades, by market type.
+  bot.onText(/^\/edge\b/, async msg => {
+    if (!isAdmin(msg.chat.id)) return;
+    try {
+      const rows = await getSettledPaperTrades();
+      const text = formatEdgeReport(summarizeEdge(rows));
+      return bot.sendMessage(msg.chat.id, text.slice(0, 4000));
+    } catch (err) {
+      return bot.sendMessage(msg.chat.id, `Edge report failed: ${err.message}`);
+    }
   });
 
   // /cancel

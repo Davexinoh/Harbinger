@@ -1,13 +1,13 @@
 import { getEvents } from "../bayse/client.js";
+import { evaluateMarket, strategyConfig } from "./strategy.js";
 
 const CACHE_TTL  = 2 * 60 * 1000;
 const MIN_PRICE  = 0.10;
 const MAX_PRICE  = 0.90;
-const MIN_EDGE   = 0.05; // minimum edge to enter — no overpriced trades
 
 let eventCache = { data: null, ts: 0 };
 
-function isTradeable(event, market) {
+export function isTradeable(event, market) {
   if ((event.engine  || "").toUpperCase() === "AMM") return false;
   if ((market.engine || "").toUpperCase() === "AMM") return false;
   if (market.status !== "open")                       return false;
@@ -16,40 +16,57 @@ function isTradeable(event, market) {
   return true;
 }
 
-// Pick the side with real edge based on signal direction
-// Signal says UP + market prices YES at 30¢ = high edge (market undervalues UP)
-// Signal says UP + market prices YES at 85¢ = negative edge (market overvalues UP)
-function getBestSide(market, signalDirection) {
-  const p1     = market.outcome1Price || 0.5;
-  const p2     = 1 - p1;
-  const signalUp = signalDirection === "UP" || signalDirection === "YES";
+// Pure selection over a list of events (no network): every tradeable market is
+// evaluated by strategy.evaluateMarket, both sides priced, and the market with
+// the largest edge above MIN_EDGE whose conviction clears the user's threshold
+// wins. Returns { match, skips } where skips counts the reasons markets were
+// passed over (logged as one line, not one per market).
+export function pickBest(events, signals, {
+  threshold = 0.5,
+  excluded  = new Set(),
+  cfg       = strategyConfig(),
+} = {}) {
+  const skips = {};
+  const skip  = reason => { skips[reason] = (skips[reason] || 0) + 1; };
+  const candidates = [];
 
-  const edge1 = signalUp  ? (0.5 - p1) : (p1 - 0.5); // edge buying outcome1
-  const edge2 = !signalUp ? (0.5 - p2) : (p2 - 0.5); // edge buying outcome2
+  for (const event of events) {
+    if (excluded.has(event.id)) { skip("already holding this event"); continue; }
+    for (const market of event.markets || []) {
+      if (!isTradeable(event, market)) continue;
 
-  if (Math.max(edge1, 0) >= Math.max(edge2, 0)) {
-    return { edge: Math.max(edge1, 0), direction: "YES" };
-  } else {
-    return { edge: Math.max(edge2, 0), direction: "NO" };
+      const ev = evaluateMarket(event, market, signals, cfg);
+      if (!ev.ok) {
+        // Edge failures carry numbers; bucket them so the log stays short.
+        skip(ev.reason.startsWith("edge ") ? `edge ≤ MIN_EDGE (${ev.marketType})` : `${ev.marketType}: ${ev.reason}`);
+        continue;
+      }
+      if (ev.conviction < threshold) {
+        skip(`conviction below user threshold (${ev.marketType})`);
+        continue;
+      }
+      candidates.push({ event, market, evaluation: ev });
+    }
   }
+
+  if (!candidates.length) return { match: null, skips };
+
+  candidates.sort((a, b) => b.evaluation.edge - a.evaluation.edge);
+  const best = candidates[0];
+  return {
+    match: {
+      event:      best.event,
+      market:     best.market,
+      edge:       best.evaluation.edge,
+      direction:  best.evaluation.direction,
+      evaluation: best.evaluation,
+    },
+    skips,
+  };
 }
 
-// BTC short-term markets get sniper priority bonus
-function isBTCSniper(event) {
-  const t = (event.title || "").toLowerCase();
-  return (t.includes("bitcoin") || t.includes("btc")) &&
-    (t.includes("15 min") || t.includes("15min") || t.includes("hour") || t.includes("1h"));
-}
-
-export async function findMarket(
-  pubKey,
-  preferred       = null,
-  excluded        = new Set(),
-  strictCategory  = false,
-  signalDirection = "UP"
-) {
+async function loadEvents(pubKey) {
   const now = Date.now();
-
   if (!eventCache.data || now - eventCache.ts > CACHE_TTL) {
     const categories = ["crypto", "sports", "finance", "politics", "entertainment"];
     const results    = await Promise.all(
@@ -72,10 +89,19 @@ export async function findMarket(
     eventCache = { data: all, ts: now };
     console.log(`[Scorer] Cache refreshed — ${all.length} events`);
   }
+  return eventCache.data;
+}
 
-  const events = eventCache.data;
+export async function findMarket(
+  pubKey,
+  preferred      = null,
+  excluded       = new Set(),
+  strictCategory = false,
+  signals        = {},
+  { threshold = 0.5, cfg = strategyConfig() } = {}
+) {
+  const events = await loadEvents(pubKey);
 
-  // Case-insensitive category filter
   let pool = preferred
     ? events.filter(e =>
         e._category?.toLowerCase() === preferred.toLowerCase() ||
@@ -87,67 +113,21 @@ export async function findMarket(
     console.log(`[Scorer] No events in "${preferred}" — not falling back`);
     return null;
   }
+  if (!strictCategory && preferred && pool.length === 0) pool = events;
 
-  if (!strictCategory && preferred && pool.length === 0) {
-    pool = events;
-  }
+  const { match, skips } = pickBest(pool, signals, { threshold, excluded, cfg });
 
-  // Score all candidates
-  const candidates = [];
-
-  for (const event of pool) {
-    if (excluded.has(event.id)) continue;
-    const market = (event.markets || []).find(m => isTradeable(event, m));
-    if (!market) continue;
-
-    const { edge, direction } = getBestSide(market, signalDirection);
-    const sniperBonus = isBTCSniper(event) ? 0.10 : 0;
-
-    candidates.push({
-      event,
-      market,
-      edge:      edge + sniperBonus,
-      rawEdge:   edge,
-      direction,
-      isSniper:  sniperBonus > 0,
-    });
-  }
-
-  if (!candidates.length) {
-    console.log(`[Scorer] No tradeable market (preferred: ${preferred || "all"})`);
+  const skipLine = Object.entries(skips).map(([r, n]) => `${n}× ${r}`).join("; ");
+  if (!match) {
+    console.log(`[Scorer] No trade (preferred: ${preferred || "all"}) — skipped: ${skipLine || "nothing tradeable"}`);
     return null;
   }
 
-  // Sort by edge
-  candidates.sort((a, b) => b.edge - a.edge);
-
-  // Hard filter — only enter if real edge exists
-  // No positive edge = market is fairly or over-priced for our signal = skip
-  const valid = candidates.filter(c => c.rawEdge >= MIN_EDGE);
-
-  if (!valid.length) {
-    console.log(
-      `[Scorer] No positive-edge market found — best was ` +
-      `"${candidates[0].event.title}" rawEdge:${candidates[0].rawEdge.toFixed(3)} — skipping`
-    );
-    return null;
-  }
-
-  const best = valid[0];
-
+  const e = match.evaluation;
   console.log(
-    `[Scorer] Selected "${best.event.title}" | ` +
-    `cat:${best.event._category} | ` +
-    `p:${best.market.outcome1Price} | ` +
-    `edge:${best.rawEdge.toFixed(3)} | ` +
-    `dir:${best.direction}` +
-    (best.isSniper ? " | 🎯 SNIPER" : "")
+    `[Scorer] Selected "${match.event.title}" | ${e.marketType} | ${e.direction} | ` +
+    `p=${e.modelProb.toFixed(3)} price=${e.price.toFixed(3)} fee=${e.feePerShare.toFixed(3)} ` +
+    `edge=${e.edge.toFixed(3)}` + (skipLine ? ` | skipped: ${skipLine}` : "")
   );
-
-  return {
-    event:     best.event,
-    market:    best.market,
-    edge:      best.edge,
-    direction: best.direction,
-  };
+  return match;
 }

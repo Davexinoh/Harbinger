@@ -9,7 +9,15 @@ const market = {
   id: "mkt-1", outcome1Id: "o-up", outcome2Id: "o-down",
   outcome1Label: "Up", outcome2Label: "Down", outcome1Price: 0.5, outcome2Price: 0.5,
 };
-const match   = { event: { id: "evt-1", title: "Bitcoin Up or Down" }, market, direction: "YES" };
+// A strategy evaluation with edge comfortably above MIN_EDGE, also on the
+// mocked quote below (0.60 − 0.5125 − 4.76/186 ≈ 0.062).
+const evaluation = {
+  ok: true, direction: "YES", modelProb: 0.6, pUp: 0.6, price: 0.5,
+  feePerShare: 0.05 * 0.5 / 0.95, edge: 0.6 - 0.5 - 0.05 * 0.5 / 0.95, feeSource: "default",
+  composite: 0.6, conviction: 0.6, marketType: "BTC_UPDOWN_15M",
+  components: { btc15m: { score: 0.6, weight: 0.3, label: "btc" } },
+};
+const match   = { event: { id: "evt-1", title: "Bitcoin Up or Down" }, market, direction: "YES", evaluation };
 const signals = { composite: 0.6, direction: "UP", btc15m: { label: "btc" } };
 
 let calls;
@@ -173,7 +181,7 @@ test("claimed row records the bought outcome ID (paper and live)", async () => {
   await executeTrade(user(), match, signals, deps({}));
   assert.equal(calls.claim[0].outcome_id, "o-up");
   await executeTrade(user({ trading_mode: "live" }),
-    { ...match, direction: "NO" }, signals, deps(LIVE));
+    { ...match, evaluation: { ...evaluation, direction: "NO", modelProb: 0.6, price: 0.5 } }, signals, deps(LIVE));
   assert.equal(calls.claim[0].outcome_id, "o-down");
 });
 
@@ -212,4 +220,60 @@ test("paper quote with an out-of-range price is refused", async () => {
   const d = deps({}, { getQuote: async () => ({ price: 51.25, quantity: 1.86 }) });
   await assert.rejects(executeTrade(user(), match, signals, d), /no usable/);
   assert.equal(calls.fail[0].status, "error");
+});
+
+// ─── PR 4: strategy gate and record ──────────────────────────────────────────
+
+test("no strategy evaluation → blocked before anything touches Bayse or the DB", async () => {
+  const d = deps({});
+  await assert.rejects(executeTrade(user(), { ...match, evaluation: undefined }, signals, d), e => e.blocked);
+  await assert.rejects(executeTrade(user(), { ...match, evaluation: { ...evaluation, ok: false } }, signals, d), e => e.blocked);
+  assert.equal(calls.claim.length + calls.getQuote.length + calls.placeOrder.length, 0);
+});
+
+test("evaluation edge at or below MIN_EDGE is blocked", async () => {
+  const d = deps({ MIN_EDGE: "0.10" });
+  await assert.rejects(executeTrade(user(), match, signals, d), e => e.blocked && /MIN_EDGE/.test(e.message));
+  assert.equal(calls.claim.length, 0);
+});
+
+test("claimed row carries model prob, price, fee, edge, market type and components", async () => {
+  await executeTrade(user({ trading_mode: "live" }), match, signals, deps(LIVE));
+  const c = calls.claim[0];
+  assert.equal(c.model_prob, 0.6);
+  assert.equal(c.entry_price, 0.5);
+  assert.equal(c.entry_fee_per_share, evaluation.feePerShare);
+  assert.equal(c.edge, evaluation.edge);
+  assert.equal(c.edge_fee_source, "default");
+  assert.equal(c.market_type, "BTC_UPDOWN_15M");
+  assert.equal(c.signal_components.used.btc15m.score, 0.6);
+  // Live keeps the pre-trade estimate (finalize passes no override).
+  assert.equal(calls.insertTrade[0].edge, undefined);
+});
+
+test("paper re-prices the edge on the quote's real price and fee", async () => {
+  const r = await executeTrade(user(), match, signals, deps({}));
+  const t = calls.insertTrade[0];
+  assert.equal(t.entry_price, 0.5125);
+  assert.ok(Math.abs(t.entry_fee_per_share - 4.76 / 186) < 1e-12);
+  assert.ok(Math.abs(t.edge - (0.6 - 0.5125 - 4.76 / 186)) < 1e-12);
+  assert.equal(t.edge_fee_source, "quote");
+  assert.equal(r.edge, t.edge);
+});
+
+test("paper: quote that erases the edge is skipped, frees the market, not an error", async () => {
+  const d = deps({}, { getQuote: async () => ({ price: 0.58, quantity: 1.6, amount: 100, fee: 5,
+    currencyBaseMultiplier: 100, completeFill: true }) });
+  await assert.rejects(executeTrade(user(), match, signals, d), e => e.blocked && /Edge on quote/.test(e.message));
+  assert.equal(calls.insertTrade.length, 0);
+  assert.equal(calls.fail.length, 1);
+  assert.equal(calls.fail[0].status, "skipped");
+});
+
+test("bearish trade is sized on conviction like a bullish one", async () => {
+  const bear = { ...evaluation, direction: "NO", composite: 0.3, conviction: 0.7 };
+  await executeTrade(user(), { ...match, evaluation: bear }, { ...signals, composite: 0.3 }, deps({}));
+  assert.equal(calls.claim[0].amount, sizeTrade(user(), 0.7));
+  assert.equal(calls.claim[0].outcome_id, "o-down");
+  assert.ok(sizeTrade(user(), 0.7) > sizeTrade(user(), 0.3));
 });

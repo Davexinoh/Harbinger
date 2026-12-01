@@ -24,13 +24,41 @@ The four scores combine into one weighted composite between 0 and 1. Direction i
 
 ## Signals → Decision → Trade
 
-When the composite crosses the user's confidence threshold, the engine looks for a market worth taking.
+Every tick the engine scores every open CLOB market (AMM excluded, 10¢–90¢) and asks two questions.
 
-It considers CLOB markets only — AMM events are excluded outright — priced between 10¢ and 90¢, skipping any event where the user already holds an open position. Each candidate is scored on **edge**: how far the market's price sits from 50¢ in the direction the signal points. A signal reading UP against a market pricing YES at 30¢ is edge. The same signal against YES at 85¢ is not, and the engine passes. Nothing is entered below 5¢ of edge, regardless of how strong the composite is. Bitcoin short-horizon markets get a ranking bonus.
+**1. Can any signal predict this market?** Signals are only applied where they mean something:
 
-Position size scales with conviction, from half the user's maximum at threshold toward the full amount as the composite approaches 1, with a ₦100 floor. Orders are placed as NGN market orders. A five-minute cooldown separates trades per user.
+| Signal | Used on |
+|---|---|
+| BTC / ETH / SOL momentum (Binance ~2h + 24h) | that same asset's *up or down* markets only |
+| BTC 15m (RSI + 5-candle momentum) | Bitcoin *up or down* only |
+| RSS sentiment (keyword count, mostly crypto feeds) | crypto *up or down* markets, as a small term |
+| Market pressure (avg YES price of Bayse crypto markets) | never: it predicts a market from its own prices. Still logged and recorded. |
 
-**The sniper** runs a tighter loop alongside the main engine, scanning every 10 seconds for freshly opened *Bitcoin Up or Down* markets still priced between 42¢ and 58¢. When the BTC 15m signal alone clears 0.56, it fires on those directly — the edge in a 15-minute market decays too fast to wait for the next 60-second tick.
+Sports, politics, entertainment, finance, threshold markets ("Will BTC hit $X?") and titles naming two assets are skipped with a logged reason. Nothing in the signal set predicts them.
+
+**2. Is there edge after fees, on either side?** The applicable scores are averaged (weights momentum 0.35, BTC 15m 0.30, sentiment 0.15, renormalised over those that apply) into a composite `c`, and mapped to a probability with one explicit, linear calibration:
+
+```
+p_up = clamp(0.5 + MODEL_SLOPE × (c − 0.5), 0.05, 0.95)        p_down = 1 − p_up
+edge = p − price − fee_per_share
+```
+
+`fee_per_share` is the fee in price units: from the Bayse quote in paper mode (`fee / (shares × ₦100)`), otherwise `FEE_PCT × price / (1 − FEE_PCT)`. `edge > 0` is exactly "expected value after fees is positive". Both outcomes are priced and the larger edge is taken, so a bearish model buys DOWN/NO. A trade fires only when `edge > MIN_EDGE`. In paper mode the edge is checked again on the real quote; if slippage or the fee erases it the trade is recorded as `skipped`.
+
+`MODEL_SLOPE = 1` takes the composite at face value. It is **uncalibrated**: the Phase 0 backtest found the BTC 15m signal at chance (a true slope near 0). Paper data is what fits it; see `/edge`.
+
+The user's threshold applies to two-sided conviction `0.5 + |c − 0.5|`, and position size scales with it, from half the user's maximum at threshold toward the full amount, with a ₦100 floor. Orders are NGN market orders. A five-minute cooldown separates trades per user.
+
+**The sniper** scans every 10 seconds for freshly opened *Bitcoin Up or Down* markets priced 42¢–58¢ and runs the same edge test with the BTC 15m signal alone, in either direction.
+
+### What each trade records
+
+`model_prob` (for the side bought), `entry_price`, `entry_fee_per_share`, `edge`, `edge_fee_source` (`quote` or `default`), `market_type` (e.g. `BTC_UPDOWN_15M`) and `signal_components` (JSON: components used, raw scores, composite, `p_up`). Paper and live.
+
+### `/edge` (operator only)
+
+Summarises settled **paper** trades by market type: trades (and distinct markets), hit-rate with a 95% interval, break-even hit-rate (average `price + fee`), average model probability, average edge at entry, and realised EV per ₦100 after fees. A market type has shown an edge only when the **low end** of its hit interval is above break-even, counted on distinct markets. Rough sample sizes at break-even 52.5%: an observed 60% needs ~115 independent markets, 57.5% ~265, 55% ~1,070.
 
 ---
 
@@ -74,7 +102,7 @@ Users connect their Bayse API keys through a guided flow. Keys are validated wit
 
 `/start` `/connect` `/disconnect` `/setup` `/run` `/pause` `/resume` `/stop` `/status` `/signals` `/category` `/markets` `/trades` `/pnl` `/mode` `/paper` `/golive` `/cancel`
 
-Operator only: `/halt` `/unhalt`
+Operator only: `/halt` `/unhalt` `/edge`
 
 ---
 

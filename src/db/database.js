@@ -93,6 +93,23 @@ export async function initSchema() {
       // The Bayse outcome ID actually bought. The resolver settles on this,
       // not on label matching. NULL on trades placed before this column.
       `ALTER TABLE trades ADD COLUMN IF NOT EXISTS outcome_id TEXT`,
+      // Strategy record (see engine/strategy.js). What the model believed at
+      // entry, so settled trades can measure calibration and EV per market
+      // type. NULL on trades placed before these columns existed.
+      //   model_prob          model probability the bought side wins
+      //   entry_price         share price the edge was computed on (quote price in paper)
+      //   entry_fee_per_share fee in probability units (₦ per ₦1 of payout)
+      //   edge                model_prob − entry_price − entry_fee_per_share
+      //   edge_fee_source     'quote' (real Bayse fee) or 'default' (FEE_PCT)
+      //   market_type         e.g. BTC_UPDOWN_15M
+      //   signal_components   JSON: components used, raw signal scores, composite, p_up
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS model_prob REAL`,
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS entry_price REAL`,
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS entry_fee_per_share REAL`,
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS edge REAL`,
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS edge_fee_source TEXT`,
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS market_type TEXT`,
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS signal_components JSONB`,
     ];
 
     for (const m of migrations) {
@@ -252,9 +269,13 @@ export async function claimTrade(t) {
   const r = await getPool().query(`
     INSERT INTO trades
       (chat_id, event_id, market_id, event_title, outcome_label,
-       signal_source, side, outcome, amount, status, mode, outcome_id)
+       signal_source, side, outcome, amount, status, mode, outcome_id,
+       model_prob, entry_price, entry_fee_per_share, edge, edge_fee_source,
+       market_type, signal_components)
     SELECT $1::text, $2::text, $3::text, $4::text, $5::text,
-           $6::text, $7::text, $8::text, $9::real, 'pending', $10::text, $11::text
+           $6::text, $7::text, $8::text, $9::real, 'pending', $10::text, $11::text,
+           $12::real, $13::real, $14::real, $15::real, $16::text,
+           $17::text, $18::jsonb
     WHERE NOT EXISTS (
       SELECT 1 FROM trades
       WHERE chat_id=$1::text AND market_id=$3::text AND status IN ('pending','open')
@@ -265,6 +286,9 @@ export async function claimTrade(t) {
     t.chat_id, t.event_id, t.market_id, t.event_title,
     t.outcome_label || null, t.signal_source || null,
     t.side || "BUY", t.outcome, t.amount, t.mode || "live", t.outcome_id ?? null,
+    t.model_prob ?? null, t.entry_price ?? null, t.entry_fee_per_share ?? null,
+    t.edge ?? null, t.edge_fee_source ?? null, t.market_type ?? null,
+    t.signal_components != null ? JSON.stringify(t.signal_components) : null,
   ]);
   return r.rows[0]?.id ?? null;
 }
@@ -274,10 +298,16 @@ export async function finalizeTrade(id, t) {
   await getPool().query(`
     UPDATE trades SET
       status='open', amount=$2, fill_price=$3, quantity=$4, fee=$5,
-      payout_per_share=$6, bayse_order_id=$7, executed_at=NOW()
+      payout_per_share=$6, bayse_order_id=$7, executed_at=NOW(),
+      entry_price=COALESCE($8, entry_price),
+      entry_fee_per_share=COALESCE($9, entry_fee_per_share),
+      edge=COALESCE($10, edge),
+      edge_fee_source=COALESCE($11, edge_fee_source)
     WHERE id=$1
   `, [id, t.amount, t.fill_price ?? null, t.quantity ?? null, t.fee ?? null,
-      t.payout_per_share ?? null, t.bayse_order_id || null]);
+      t.payout_per_share ?? null, t.bayse_order_id || null,
+      t.entry_price ?? null, t.entry_fee_per_share ?? null, t.edge ?? null,
+      t.edge_fee_source ?? null]);
 }
 
 // status 'error': Bayse definitely refused, nothing was placed. The row stops
@@ -348,4 +378,16 @@ export async function getPnL(chatId, mode = "live") {
     WHERE chat_id=$1 AND status='resolved' AND mode=$2
   `, [String(chatId), mode]);
   return r.rows[0];
+}
+
+// Settled paper trades with their entry record, for the /edge report.
+export async function getSettledPaperTrades() {
+  const r = await getPool().query(`
+    SELECT id, market_id, market_type, outcome, amount, pnl, fee,
+           model_prob, entry_price, entry_fee_per_share, edge, edge_fee_source
+    FROM trades
+    WHERE mode='paper' AND status='resolved'
+    ORDER BY resolved_at ASC
+  `);
+  return r.rows;
 }

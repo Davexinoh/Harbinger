@@ -6,6 +6,7 @@ import {
 import { effectiveMode, MODE_PAPER } from "./tradingMode.js";
 import { evaluateRisk, riskConfig, ngnWallet } from "./riskGuard.js";
 import { isHalted } from "./killSwitch.js";
+import { strategyConfig, quoteFeePerShare, computeEdge, componentRecord } from "./strategy.js";
 
 // Thrown when a guard declines a trade. Callers treat it as a skip, not a failure.
 export class TradeBlocked extends Error {
@@ -58,18 +59,31 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
   if (!pubKey || !secKey) throw new Error("Missing keys");
 
   const { event, market } = match;
+  const ev = match.evaluation;
+  // Every trade must come through strategy.evaluateMarket. No evaluation means
+  // nobody checked the market is predictable or that the edge clears fees.
+  if (!ev?.ok || !Number.isFinite(ev.modelProb) || !Number.isFinite(ev.edge)) {
+    throw new TradeBlocked("No strategy evaluation with positive edge — not trading");
+  }
+  const cfg = strategyConfig(d.env);
+  if (!(ev.edge > cfg.minEdge)) {
+    throw new TradeBlocked(`Edge ${ev.edge.toFixed(3)} ≤ MIN_EDGE ${cfg.minEdge}`);
+  }
+
   const dedupeKey = `${user.chat_id}:${event.id}:${market.id}`;
   if (inFlight.has(dedupeKey)) throw new Error("Already in flight");
   inFlight.add(dedupeKey);
 
   try {
     // Use direction from scorer edge analysis — not raw signal direction
-    const direction = match.direction || (signals.direction === "UP" ? "YES" : "NO");
+    const direction = ev.direction;
 
     const { outcomeId, outcomeLabel } = resolveOutcomeId(market, direction);
     if (!outcomeId) throw new Error(`Cannot resolve outcomeId for ${direction}`);
 
-    const amount = sizeTrade(user, signals.composite);
+    // Sized on two-sided conviction (0.5 + |composite − 0.5|), not raw
+    // bullishness, so a bearish trade is sized like a bullish one.
+    const amount = sizeTrade(user, ev.conviction ?? signals.composite);
     const mode   = effectiveMode(user, d.env);
 
     // ── Guards: kill switch, daily-loss cap, balance cap ──
@@ -98,6 +112,13 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
       outcome_id:    String(outcomeId),
       amount,
       mode,
+      model_prob:          ev.modelProb,
+      entry_price:         ev.price,
+      entry_fee_per_share: ev.feePerShare,
+      edge:                ev.edge,
+      edge_fee_source:     ev.feeSource || "default",
+      market_type:         ev.marketType,
+      signal_components:   componentRecord(ev, signals),
     });
     if (tradeId == null) throw new TradeBlocked("Already holding a position in this market");
 
@@ -139,6 +160,19 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
           console.log(`[Executor] PAPER ${user.chat_id} — quote is a partial fill`);
         }
 
+        // Re-check the edge on the real quote: actual price after slippage
+        // and Bayse's actual fee. The screen used the displayed price and
+        // FEE_PCT; this is the number that decides.
+        const feePS = quoteFeePerShare(quote);
+        if (feePS == null) throw new Error("Paper: quote returned no usable fee");
+        const quoteEdge = computeEdge(ev.modelProb, price, feePS);
+        if (!(quoteEdge > cfg.minEdge)) {
+          const why = `Edge on quote ${quoteEdge.toFixed(3)} ≤ MIN_EDGE ${cfg.minEdge} ` +
+                      `(p=${ev.modelProb.toFixed(3)} price=${price.toFixed(4)} fee=${feePS.toFixed(4)})`;
+          await d.failTrade(tradeId, "skipped", why).catch(() => {});
+          throw new TradeBlocked(why);
+        }
+
         result = { paper: true, quote };
         trade = {
           mode:             MODE_PAPER,
@@ -149,10 +183,14 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
           // Winning share pays 1 unit of the base currency: ₦100 for NGN.
           payout_per_share: parseFloat(quote.currencyBaseMultiplier) || 100,
           bayse_order_id:   null,
+          entry_price:         price,
+          entry_fee_per_share: feePS,
+          edge:                quoteEdge,
+          edge_fee_source:     "quote",
         };
       } catch (err) {
         // Paper never touches money, so any failure simply frees the market.
-        await d.failTrade(tradeId, "error", err.message).catch(() => {});
+        if (!err?.blocked) await d.failTrade(tradeId, "error", err.message).catch(() => {});
         throw err;
       }
     } else {
@@ -202,6 +240,8 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
     return {
       tradeId,
       result,
+      edge:         trade.edge ?? ev.edge,
+      modelProb:    ev.modelProb,
       amount:       trade.amount,
       direction,
       outcomeLabel: outcomeLabel || direction,

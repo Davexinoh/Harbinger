@@ -39,16 +39,32 @@ async function cryptoSignal() {
   );
 
   let bullVotes = 0, bearVotes = 0;
+  const perAsset = {};
 
   tickers.forEach((t, i) => {
     const chg24  = parseFloat(t.priceChangePercent) || 0;
-    const klines = klineResults[i];
+    // Binance doesn't promise ticker order matches the request: pair klines
+    // by symbol, not by position.
+    const idx    = symbols.indexOf(t.symbol);
+    const klines = klineResults[idx >= 0 ? idx : i];
+    // Three 1h candles, close[2] vs close[0]: a ~2h change, despite the name.
     const chg1h  = klines
       ? (parseFloat(klines[2]?.[4]) - parseFloat(klines[0]?.[4])) / parseFloat(klines[0]?.[4]) * 100
       : 0;
 
-    if (chg1h > 0.05 && chg24 > 0) bullVotes++;
-    else if (chg1h < -0.05 && chg24 < 0) bearVotes++;
+    let vote = 0;
+    if (chg1h > 0.05 && chg24 > 0) { bullVotes++; vote = 1; }
+    else if (chg1h < -0.05 && chg24 < 0) { bearVotes++; vote = -1; }
+
+    // Per-asset view, used only on that asset's own up/down markets (see
+    // engine/strategy.js). One asset's vote carries half the full 0.35 swing
+    // the three-asset consensus can reach.
+    const asset = (idx >= 0 ? symbols[idx] : symbols[i]).replace(/USDT$/, "");
+    perAsset[asset] = {
+      score:     clamp(0.5 + vote * 0.175),
+      direction: vote > 0 ? "UP" : vote < 0 ? "DOWN" : null,
+      label:     `${asset} 2h:${chg1h.toFixed(2)}% 24h:${chg24.toFixed(2)}%`,
+    };
   });
 
   const direction = bullVotes >= bearVotes ? "UP" : "DOWN";
@@ -57,6 +73,7 @@ async function cryptoSignal() {
   return {
     score,
     direction,
+    perAsset,
     label: `Crypto ${bullVotes}↑/${bearVotes}↓`,
   };
 }
