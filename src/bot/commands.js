@@ -6,6 +6,10 @@ import {
   getRecentTrades, getPnL,
 } from "../db/database.js";
 import { getEngineStatus }  from "../engine/engineLoop.js";
+import {
+  effectiveMode, liveTradingAllowed,
+  MODE_LIVE, MODE_PAPER, GO_LIVE_PHRASE,
+} from "../engine/tradingMode.js";
 
 const CATEGORIES = ["sports", "crypto", "politics", "entertainment", "finance", "all"];
 
@@ -15,7 +19,14 @@ const STEP = {
   THRESHOLD: "threshold",
   LIMIT:     "limit",
   CATEGORY:  "category",
+  GO_LIVE:   "golive",
 };
+
+function modeLine(user) {
+  return effectiveMode(user) === MODE_LIVE
+    ? `Mode         LIVE  (real money)`
+    : `Mode         PAPER (no real money)`;
+}
 
 function bar(score = 0.5) {
   const f = Math.round(Math.max(0, Math.min(1, score)) * 10);
@@ -169,6 +180,7 @@ export function registerCommands(bot) {
     return bot.sendMessage(msg.chat.id,
       `HARBINGER  //  engine online\n\n` +
       `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
+      `${modeLine(user)}\n\n` +
       `Signals are live. Watching markets.\n` +
       `Trades fire when composite confidence\n` +
       `crosses your threshold.\n\n` +
@@ -230,6 +242,7 @@ export function registerCommands(bot) {
       `HARBINGER  //  status\n\n` +
       `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
       `Engine       ${state}\n` +
+      `${modeLine(user)}\n` +
       `Threshold    ${user?.threshold || 0.6}\n` +
       `Max trade    ₦${user?.max_trade_amount || 200}\n` +
       `Category     ${cat}\n` +
@@ -329,7 +342,8 @@ export function registerCommands(bot) {
       const pnl  = t.pnl != null
         ? `  ${t.pnl > 0 ? "+" : ""}₦${Math.abs(t.pnl).toFixed(0)}`
         : "";
-      return `${i + 1}. ${icon} ${t.event_title.slice(0, 35)}\n   ${t.outcome} · ₦${t.amount}${pnl}`;
+      const tag  = t.mode === "paper" ? " [paper]" : "";
+      return `${i + 1}. ${icon} ${t.event_title.slice(0, 35)}${tag}\n   ${t.outcome} · ₦${t.amount}${pnl}`;
     });
     return bot.sendMessage(msg.chat.id,
       `HARBINGER  //  recent trades\n\n` +
@@ -341,8 +355,11 @@ export function registerCommands(bot) {
 
   // /pnl
   bot.onText(/\/pnl/, async msg => {
-    const pnl = await getPnL(String(msg.chat.id));
-    if (!pnl || pnl.total === 0) {
+    const [live, paper] = await Promise.all([
+      getPnL(String(msg.chat.id), MODE_LIVE),
+      getPnL(String(msg.chat.id), MODE_PAPER),
+    ]);
+    if ((!live || live.total === 0) && (!paper || paper.total === 0)) {
       return bot.sendMessage(msg.chat.id,
         `HARBINGER  //  no data yet\n\n` +
         `P&L tracks once markets resolve.\n` +
@@ -350,19 +367,78 @@ export function registerCommands(bot) {
         `→ /trades to see open positions`
       );
     }
-    const rate    = ((pnl.wins / pnl.total) * 100).toFixed(1);
-    const net     = pnl.net.toFixed(2);
-    const netSign = pnl.net >= 0 ? "+" : "";
+    const block = (label, p, showFees) => {
+      if (!p || p.total === 0) return `${label}\nNo settled trades yet.\n`;
+      const net  = Number(p.net);
+      const rate = ((p.wins / p.total) * 100).toFixed(1);
+      return (
+        `${label}\n` +
+        `Trades      ${p.total}\n` +
+        `Wins        ${p.wins}  (${rate}%)\n` +
+        `Losses      ${p.losses}\n` +
+        (showFees ? `Fees paid   ₦${Number(p.fees).toFixed(2)}\n` : "") +
+        `Net P&L     ${net >= 0 ? "+" : "-"}₦${Math.abs(net).toFixed(2)}\n`
+      );
+    };
 
     return bot.sendMessage(msg.chat.id,
       `HARBINGER  //  performance\n\n` +
       `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
-      `Trades      ${pnl.total}\n` +
-      `Wins        ${pnl.wins}  (${rate}%)\n` +
-      `Losses      ${pnl.losses}\n\n` +
-      `Net P&L     ${netSign}₦${net}\n\n` +
+      block("LIVE  (real money)", live, false) + `\n` +
+      block("PAPER (simulated, after fees)", paper, true) + `\n` +
       `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
       `→ /trades for detailed history`
+    );
+  });
+
+  // /mode
+  bot.onText(/^\/mode\b/, async msg => {
+    const user = await getUser(msg.chat.id);
+    const allowed = liveTradingAllowed();
+    return bot.sendMessage(msg.chat.id,
+      `HARBINGER  //  trading mode\n\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
+      `${modeLine(user)}\n\n` +
+      `Paper mode runs the full engine but only asks Bayse\n` +
+      `for a quote. No order is placed and no money moves.\n` +
+      `/pnl shows what it would have made, after fees.\n\n` +
+      (allowed
+        ? `→ /golive   switch to real-money trading\n→ /paper    switch back to paper`
+        : `Live trading is switched off on this bot.`)
+    );
+  });
+
+  // /paper
+  bot.onText(/^\/paper\b/, async msg => {
+    await updateUser(msg.chat.id, { trading_mode: MODE_PAPER, setup_step: null });
+    return bot.sendMessage(msg.chat.id,
+      `HARBINGER  //  paper mode\n\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
+      `Switched to PAPER. No real orders will be placed.\n` +
+      `Open live positions are not affected.`
+    );
+  });
+
+  // /golive — two-step: explain, then require the exact phrase
+  bot.onText(/^\/golive\b/, async msg => {
+    if (!liveTradingAllowed()) {
+      return bot.sendMessage(msg.chat.id,
+        `Live trading is switched off on this bot.\nThe engine runs in paper mode only.`
+      );
+    }
+    const user = await getUser(msg.chat.id);
+    if (!user?.bayse_pub_key || !user?.bayse_sec_key) {
+      return bot.sendMessage(msg.chat.id, `No keys connected.\n\n→ /connect first.`);
+    }
+    await updateUser(msg.chat.id, { setup_step: STEP.GO_LIVE });
+    return bot.sendMessage(msg.chat.id,
+      `HARBINGER  //  go live?\n\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
+      `Live mode places REAL orders on Bayse with your money.\n` +
+      `Bayse charges a fee on every trade, and the engine\n` +
+      `can lose. Check your paper results in /pnl first.\n\n` +
+      `To confirm, reply exactly:\n${GO_LIVE_PHRASE}\n\n` +
+      `/cancel to stay on paper`
     );
   });
 
@@ -466,6 +542,22 @@ export function registerCommands(bot) {
           `in your preferred category.\n\n` +
           CATEGORIES.map((c, i) => `  ${i + 1}. ${c}`).join("\n") +
           `\n\nSend the category name:`
+        );
+      }
+
+      case STEP.GO_LIVE: {
+        if (text !== GO_LIVE_PHRASE || !liveTradingAllowed()) {
+          await updateUser(chatId, { setup_step: null });
+          return bot.sendMessage(chatId,
+            `Not confirmed. You're still on PAPER.\n\n→ /golive to try again`
+          );
+        }
+        await updateUser(chatId, { trading_mode: MODE_LIVE, setup_step: null });
+        return bot.sendMessage(chatId,
+          `HARBINGER  //  LIVE\n\n` +
+          `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
+          `Real-money trading is on.\n` +
+          `→ /paper at any time to switch back`
         );
       }
 

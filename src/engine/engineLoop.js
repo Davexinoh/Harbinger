@@ -92,6 +92,9 @@ async function processUser(user, signals, pubKey) {
       amount:       result.amount,
       outcomeLabel: result.outcomeLabel,
       composite:    signals.composite,
+      mode:         result.mode,
+      fee:          result.fee,
+      fillPrice:    result.fillPrice,
     });
 
   } catch (err) {

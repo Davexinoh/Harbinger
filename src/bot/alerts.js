@@ -10,17 +10,26 @@ export async function sendAlert(chatId, text) {
   }
 }
 
-export async function sendTradeExecuted(chatId, { title, direction, amount, outcomeLabel, composite }) {
+export async function sendTradeExecuted(chatId, { title, direction, amount, outcomeLabel, composite, mode, fee, fillPrice }) {
   if (!bot) return;
-  const dir = direction === "YES" ? "↑ YES" : "↓ NO";
+  const dir   = direction === "YES" ? "↑ YES" : "↓ NO";
+  const paper = mode === "paper";
+  const head  = paper
+    ? `📝 HARBINGER  //  paper trade (no real money)`
+    : `✅ HARBINGER  //  trade executed`;
+  const extra = paper
+    ? `Price        ${fillPrice != null ? (fillPrice * 100).toFixed(1) + "¢" : "—"}\n` +
+      `Fee          ₦${fee != null ? Number(fee).toFixed(2) : "—"}\n`
+    : "";
   try {
     await bot.sendMessage(chatId,
-      `✅ HARBINGER  //  trade executed\n\n` +
+      `${head}\n\n` +
       `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
       `${title}\n\n` +
       `Direction    ${dir}\n` +
       `Fill         ${outcomeLabel || direction}\n` +
-      `Amount       ₦${amount}\n\n` +
+      `Amount       ₦${amount}\n` +
+      extra + `\n` +
       `Composite    ${(composite * 100).toFixed(0)}%\n\n` +
       `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
       `→ /trades to track this position`
@@ -45,7 +54,7 @@ export async function sendTradeFailed(chatId, { composite, error }) {
   }
 }
 
-export async function sendTradeSettled(chatId, { title, outcome, amount, pnl, currency = "NGN" }) {
+export async function sendTradeSettled(chatId, { title, outcome, amount, pnl, paper = false, currency = "NGN" }) {
   if (!bot) return;
   const won     = pnl > 0;
   const pushed  = pnl === 0;
@@ -55,7 +64,7 @@ export async function sendTradeSettled(chatId, { title, outcome, amount, pnl, cu
 
   try {
     await bot.sendMessage(chatId,
-      `${icon} HARBINGER  //  trade settled\n\n` +
+      `${icon} HARBINGER  //  ${paper ? "paper trade settled" : "trade settled"}\n\n` +
       `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
       `${title}\n\n` +
       `Outcome      ${outcome}\n` +

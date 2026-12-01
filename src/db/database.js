@@ -70,6 +70,14 @@ export async function initSchema() {
       `ALTER TABLE trades ADD COLUMN IF NOT EXISTS outcome_label TEXT`,
       `ALTER TABLE trades ADD COLUMN IF NOT EXISTS bayse_order_id TEXT`,
       `ALTER TABLE trades ADD COLUMN IF NOT EXISTS fill_price REAL`,
+      // Paper mode. Existing users land on 'paper' via the column default, so
+      // deploying this switches everyone off live trading until they opt in.
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS trading_mode TEXT NOT NULL DEFAULT 'paper'`,
+      // Trades placed before this column existed were real orders.
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'live'`,
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS quantity REAL`,
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS fee REAL`,
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS payout_per_share REAL`,
       // Update existing users threshold to 0.50 if still at old default 0.60
       `UPDATE users SET threshold = 0.50 WHERE threshold = 0.60`,
     ];
@@ -128,14 +136,16 @@ export async function insertTrade(t) {
   const r = await getPool().query(`
     INSERT INTO trades
       (chat_id, event_id, market_id, event_title, outcome_label,
-       signal_source, side, outcome, amount, fill_price, status, bayse_order_id)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+       signal_source, side, outcome, amount, fill_price, status, bayse_order_id,
+       mode, quantity, fee, payout_per_share)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
     RETURNING id
   `, [
     t.chat_id, t.event_id, t.market_id, t.event_title,
     t.outcome_label || null, t.signal_source || null,
     t.side || "BUY", t.outcome, t.amount,
     t.fill_price || null, "open", t.bayse_order_id || null,
+    t.mode || "live", t.quantity ?? null, t.fee ?? null, t.payout_per_share ?? null,
   ]);
   return r.rows[0];
 }
@@ -179,15 +189,16 @@ export async function getOpenEventIds(chatId) {
   return new Set(r.rows.map(row => row.event_id));
 }
 
-export async function getPnL(chatId) {
+export async function getPnL(chatId, mode = "live") {
   const r = await getPool().query(`
     SELECT
       COUNT(*)::int                                       AS total,
       SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END)::int     AS wins,
       SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END)::int    AS losses,
-      COALESCE(SUM(pnl), 0)                              AS net
+      COALESCE(SUM(pnl), 0)                              AS net,
+      COALESCE(SUM(fee), 0)                              AS fees
     FROM trades
-    WHERE chat_id=$1 AND status='resolved'
-  `, [String(chatId)]);
+    WHERE chat_id=$1 AND status='resolved' AND mode=$2
+  `, [String(chatId), mode]);
   return r.rows[0];
 }

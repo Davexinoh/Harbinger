@@ -34,6 +34,19 @@ Position size scales with conviction, from half the user's maximum at threshold 
 
 ---
 
+## Paper Mode (default)
+
+Harbinger starts in **paper mode**. The engine runs every signal, picks every market and sizes every trade exactly as it would live, but instead of placing an order it asks Bayse for a **quote** — the real price, fee and share count — and records that as a paper trade. The resolver settles paper trades against real outcomes, so `/pnl` shows what the strategy would actually have made **after fees**.
+
+Real-money trading needs two switches, both on:
+
+1. The operator sets `TRADING_MODE=live`. Anything else — unset, a typo — means paper.
+2. The user runs `/golive` and replies with the exact phrase `GO LIVE`.
+
+`/paper` switches a user back at any time. `/mode` shows the current mode. Deploying this change moves every existing user to paper until they opt in again.
+
+---
+
 ## What Users See
 
 Harbinger is entirely Telegram-native. No website, no dashboard.
@@ -44,7 +57,7 @@ Users connect their Bayse API keys through a guided flow. Keys are encrypted wit
 
 ## Commands
 
-`/start` `/connect` `/disconnect` `/setup` `/run` `/pause` `/resume` `/stop` `/status` `/signals` `/category` `/markets` `/trades` `/pnl` `/cancel`
+`/start` `/connect` `/disconnect` `/setup` `/run` `/pause` `/resume` `/stop` `/status` `/signals` `/category` `/markets` `/trades` `/pnl` `/mode` `/paper` `/golive` `/cancel`
 
 ---
 
@@ -60,6 +73,12 @@ Deployed on Railway as a single always-on worker. No paid AI APIs.
 npm install
 cp .env.example .env    # fill in TELEGRAM_BOT_TOKEN, DATABASE_URL, ENCRYPTION_KEY
 npm start
+```
+
+Run the tests (no network, Bayse is mocked):
+
+```bash
+npm test
 ```
 
 Verify all four signal sources resolve before enabling live trading:

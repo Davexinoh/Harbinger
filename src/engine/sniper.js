@@ -135,10 +135,13 @@ async function sniperTick() {
             amount:       result.amount,
             outcomeLabel: result.outcomeLabel,
             composite:    score,
+            mode:         result.mode,
+            fee:          result.fee,
+            fillPrice:    result.fillPrice,
           });
 
           console.log(
-            `[Sniper] ${user.chat_id} | ${direction} | p:${market.outcome1Price} | NGN ${result.amount}`
+            `[Sniper] ${result.mode.toUpperCase()} ${user.chat_id} | ${direction} | p:${market.outcome1Price} | NGN ${result.amount}`
           );
 
         } catch (err) {
