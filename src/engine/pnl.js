@@ -8,6 +8,7 @@
 // Older live trades only stored a fill price, so they keep the previous
 // estimate, which ignores the fee:
 //   won  → amount × (1 − p) / p
+// and with no fill price at all a win can't be priced: returns null.
 export function computePnl(trade, won) {
   const amount = Number(trade.amount) || 0;
   if (!won) return round2(-amount);
@@ -19,7 +20,10 @@ export function computePnl(trade, won) {
     return round2(qty * payout - amount);
   }
 
-  const p = Number(trade.fill_price) || 0.5;
+  // No usable fill price: refuse rather than assume 0.5. The resolver marks
+  // such a trade as an error instead of settling it on made-up numbers.
+  const p = Number(trade.fill_price);
+  if (!Number.isFinite(p) || p <= 0 || p > 1) return null;
   return round2(amount * (1 - p) / p);
 }
 

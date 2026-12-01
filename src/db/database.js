@@ -89,6 +89,9 @@ export async function initSchema() {
          updated_by TEXT,
          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
        )`,
+      // The Bayse outcome ID actually bought. The resolver settles on this,
+      // not on label matching. NULL on trades placed before this column.
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS outcome_id TEXT`,
     ];
 
     for (const m of migrations) {
@@ -237,9 +240,9 @@ export async function claimTrade(t) {
   const r = await getPool().query(`
     INSERT INTO trades
       (chat_id, event_id, market_id, event_title, outcome_label,
-       signal_source, side, outcome, amount, status, mode)
+       signal_source, side, outcome, amount, status, mode, outcome_id)
     SELECT $1::text, $2::text, $3::text, $4::text, $5::text,
-           $6::text, $7::text, $8::text, $9::real, 'pending', $10::text
+           $6::text, $7::text, $8::text, $9::real, 'pending', $10::text, $11::text
     WHERE NOT EXISTS (
       SELECT 1 FROM trades
       WHERE chat_id=$1::text AND market_id=$3::text AND status IN ('pending','open')
@@ -249,7 +252,7 @@ export async function claimTrade(t) {
   `, [
     t.chat_id, t.event_id, t.market_id, t.event_title,
     t.outcome_label || null, t.signal_source || null,
-    t.side || "BUY", t.outcome, t.amount, t.mode || "live",
+    t.side || "BUY", t.outcome, t.amount, t.mode || "live", t.outcome_id ?? null,
   ]);
   return r.rows[0]?.id ?? null;
 }
@@ -273,6 +276,16 @@ export async function failTrade(id, status, error) {
     "UPDATE trades SET status=$2, last_error=$3 WHERE id=$1",
     [id, status, String(error || "").slice(0, 500)]
   );
+}
+
+// A live order Bayse accepted but whose response carried no fill price. Money
+// may have moved, so keep the order id for reconciliation, but don't open a
+// position on a guessed price.
+export async function failTradeAfterOrder(id, t, error) {
+  await getPool().query(`
+    UPDATE trades SET status='error', last_error=$2, bayse_order_id=$3, amount=$4
+    WHERE id=$1
+  `, [id, String(error || "").slice(0, 500), t.bayse_order_id || null, t.amount]);
 }
 
 export async function markTradeUncertain(id, error) {

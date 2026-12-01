@@ -92,25 +92,27 @@ export function registerCommands(bot) {
       `An autonomous signal engine built for\n` +
       `Bayse prediction markets.\n\n` +
       `It watches 4 live data sources — crypto\n` +
-      `momentum, BTC precision signals, news\n` +
-      `sentiment, and sports market activity —\n` +
+      `momentum, a BTC 15-minute signal, news\n` +
+      `sentiment, and Bayse market pressure —\n` +
       `then computes a composite confidence score\n` +
       `every 60 seconds.\n\n` +
       `When the score crosses your threshold,\n` +
-      `it trades. You just watch.\n\n` +
+      `it trades. New accounts start in PAPER\n` +
+      `mode: quotes only, no real money, until\n` +
+      `you opt in with /golive.\n\n` +
       `No charts. No manual entries.\n` +
       `No emotion. Just signals → trades.\n\n` +
       `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
       `What Harbinger tracks:\n\n` +
-      `⬡ Crypto momentum  — BTC, ETH, SOL, BNB\n` +
+      `⬡ Crypto momentum  — BTC, ETH, SOL\n` +
       `⬡ BTC 15m signal   — RSI + volume + trend\n` +
-      `⬡ News sentiment   — 9 live RSS feeds\n` +
-      `⬡ Sports markets   — activity + contestedness\n\n` +
+      `⬡ News sentiment   — 4 live RSS feeds\n` +
+      `⬡ Market pressure  — Bayse crypto YES prices\n\n` +
       `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
       `Your keys. Your trades. Your edge.\n\n` +
       `→ /connect   link your Bayse API keys\n` +
       `→ /setup     configure your engine\n` +
-      `→ /run       start trading`
+      `→ /run       start the engine (paper)`
     );
   });
 
@@ -165,7 +167,7 @@ export function registerCommands(bot) {
       `  0.55 — more trades, more risk\n` +
       `  0.65 — balanced (recommended)\n` +
       `  0.80 — conservative, fewer trades\n\n` +
-      `Current: ${user.threshold || 0.6}\n\n` +
+      `Current: ${user.threshold || 0.5}\n\n` +
       `Send a number between 0.5 and 0.95:`
     );
   });
@@ -249,7 +251,7 @@ export function registerCommands(bot) {
       `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
       `Engine       ${state}\n` +
       `${modeLine(user)}\n` +
-      `Threshold    ${user?.threshold || 0.6}\n` +
+      `Threshold    ${user?.threshold || 0.5}\n` +
       `Max trade    ₦${user?.max_trade_amount || 200}\n` +
       `Category     ${cat}\n` +
       `Loss cap     ₦${risk.dailyLossLimit.toFixed(0)} / 24h (worst case)\n` +
@@ -278,7 +280,7 @@ export function registerCommands(bot) {
         `Crypto    ${bar(signals.crypto.score)}  ${arrow(signals.crypto.direction)}\n` +
         `BTC 15m   ${bar(signals.btc15m.score)}  ${arrow(signals.btc15m.direction)}\n` +
         `Sentiment ${bar(signals.sentiment.score)}  ${arrow(signals.sentiment.direction)}\n` +
-        `Sports    ${bar(signals.sports.score)}  ${arrow(signals.sports.direction)}\n\n` +
+        `Pressure  ${bar(signals.pressure.score)}  ${arrow(signals.pressure.direction)}\n\n` +
         `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
         `Composite ${bar(comp)}\n\n` +
         `${state}`

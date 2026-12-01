@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 // encryption.js validates the key at import time.
 process.env.ENCRYPTION_KEY = "0".repeat(64);
-const { executeTrade, sizeTrade } = await import("../src/engine/executor.js");
+const { executeTrade, sizeTrade, orderFillPrice, validPrice } = await import("../src/engine/executor.js");
 
 const market = {
   id: "mkt-1", outcome1Id: "o-up", outcome2Id: "o-down",
@@ -14,7 +14,7 @@ const signals = { composite: 0.6, direction: "UP", btc15m: { label: "btc" } };
 
 let calls;
 function deps(env, overrides = {}) {
-  calls = { placeOrder: [], getQuote: [], insertTrade: [], claim: [], fail: [], uncertain: [] };
+  calls = { placeOrder: [], getQuote: [], insertTrade: [], claim: [], fail: [], uncertain: [], failAfterOrder: [] };
   return {
     env,
     decrypt:     v => v,
@@ -27,6 +27,7 @@ function deps(env, overrides = {}) {
     finalizeTrade: async (id, t) => { calls.insertTrade.push({ id, ...t }); },
     failTrade:   async (id, status, e) => { calls.fail.push({ id, status, e }); },
     markTradeUncertain: async (id, e) => { calls.uncertain.push({ id, e }); },
+    failTradeAfterOrder: async (id, t, e) => { calls.failAfterOrder.push({ id, ...t, e }); },
     placeOrder:  async (...a) => { calls.placeOrder.push(a); return { id: "ord-1", price: 0.51 }; },
     getQuote:    async (...a) => {
       calls.getQuote.push(a);
@@ -164,4 +165,51 @@ test("row is claimed as the effective mode with the sized amount", async () => {
   assert.equal(calls.claim[0].mode, "live");
   assert.equal(calls.claim[0].amount, sizeTrade(user(), 0.6));
   assert.equal(calls.insertTrade[0].id, 7);
+});
+
+// ─── PR 3: outcome ID and fill price ─────────────────────────────────────────
+
+test("claimed row records the bought outcome ID (paper and live)", async () => {
+  await executeTrade(user(), match, signals, deps({}));
+  assert.equal(calls.claim[0].outcome_id, "o-up");
+  await executeTrade(user({ trading_mode: "live" }),
+    { ...match, direction: "NO" }, signals, deps(LIVE));
+  assert.equal(calls.claim[0].outcome_id, "o-down");
+});
+
+test("live fill price comes from the order response", async () => {
+  const d = deps(LIVE, { placeOrder: async () => ({ id: "ord-9", averagePrice: "0.47" }) });
+  const r = await executeTrade(user({ trading_mode: "live" }), match, signals, d);
+  assert.equal(calls.insertTrade[0].fill_price, 0.47);
+  assert.equal(r.fillPrice, 0.47);
+});
+
+test("live order with no fill price is marked error, never defaulted", async () => {
+  const d = deps(LIVE, { placeOrder: async () => ({ id: "ord-2" }) });
+  await assert.rejects(executeTrade(user({ trading_mode: "live" }), match, signals, d), /no fill price/);
+  assert.equal(calls.insertTrade.length, 0, "no open position on a guessed price");
+  assert.equal(calls.failAfterOrder.length, 1);
+  assert.equal(calls.failAfterOrder[0].id, 7);
+  assert.equal(calls.failAfterOrder[0].bayse_order_id, "ord-2");
+});
+
+test("market's displayed price is not used as a fill price", async () => {
+  const d = deps(LIVE, { placeOrder: async () => ({ id: "ord-3", price: 0 }) });
+  const m = { ...match, market: { ...market, outcome1Price: 0.62 } };
+  await assert.rejects(executeTrade(user({ trading_mode: "live" }), m, signals, d), /no fill price/);
+  assert.equal(calls.insertTrade.length, 0);
+});
+
+test("orderFillPrice / validPrice accept only a price in (0, 1]", () => {
+  assert.equal(orderFillPrice({ order: { price: 0.3 } }), 0.3);
+  assert.equal(orderFillPrice({ price: "abc", order: { averagePrice: 0.4 } }), 0.4);
+  assert.equal(orderFillPrice({}), null);
+  assert.equal(orderFillPrice(null), null);
+  for (const bad of [0, -0.1, 1.5, NaN, null, undefined, "x"]) assert.equal(validPrice(bad), null, String(bad));
+});
+
+test("paper quote with an out-of-range price is refused", async () => {
+  const d = deps({}, { getQuote: async () => ({ price: 51.25, quantity: 1.86 }) });
+  await assert.rejects(executeTrade(user(), match, signals, d), /no usable/);
+  assert.equal(calls.fail[0].status, "error");
 });

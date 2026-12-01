@@ -1,7 +1,7 @@
 import { placeOrder, getQuote, getWalletAssets, resolveOutcomeId } from "../bayse/client.js";
 import { decrypt }     from "../utils/encryption.js";
 import {
-  claimTrade, finalizeTrade, failTrade, markTradeUncertain, getExposure,
+  claimTrade, finalizeTrade, failTrade, failTradeAfterOrder, markTradeUncertain, getExposure,
 } from "../db/database.js";
 import { effectiveMode, MODE_PAPER } from "./tradingMode.js";
 import { evaluateRisk, riskConfig, ngnWallet } from "./riskGuard.js";
@@ -16,7 +16,7 @@ const inFlight = new Set();
 
 const defaultDeps = {
   placeOrder, getQuote, getWalletAssets,
-  claimTrade, finalizeTrade, failTrade, markTradeUncertain, getExposure,
+  claimTrade, finalizeTrade, failTrade, failTradeAfterOrder, markTradeUncertain, getExposure,
   isHalted: () => isHalted(),
   decrypt, env: process.env,
 };
@@ -25,6 +25,22 @@ const defaultDeps = {
 // (timeout, 5xx, network) leaves the outcome unknown.
 function definitelyRejected(err) {
   return /^Bayse 4\d\d\b/.test(err?.message || "");
+}
+
+// A usable share price is a probability in (0, 1]. Anything else is "no price".
+export function validPrice(v) {
+  const p = typeof v === "string" ? parseFloat(v) : v;
+  return typeof p === "number" && Number.isFinite(p) && p > 0 && p <= 1 ? p : null;
+}
+
+// Fill price from a Bayse order response only. Never the market's displayed
+// price and never a default: a guessed price makes P&L fiction.
+export function orderFillPrice(result) {
+  for (const v of [result?.averagePrice, result?.price, result?.order?.averagePrice, result?.order?.price]) {
+    const p = validPrice(v);
+    if (p != null) return p;
+  }
+  return null;
 }
 
 export function sizeTrade(user, composite) {
@@ -79,6 +95,7 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
       signal_source: signals.btc15m?.label || "composite",
       side:          "BUY",
       outcome:       direction,
+      outcome_id:    String(outcomeId),
       amount,
       mode,
     });
@@ -113,9 +130,9 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
         if (quote?.tradeGoesOverMaxLiability) {
           throw new Error("Paper: trade exceeds Bayse max liability — a live order would be rejected");
         }
-        const price = parseFloat(quote?.price);
+        const price = validPrice(quote?.price);
         const qty   = parseFloat(quote?.quantity);
-        if (!Number.isFinite(price) || !Number.isFinite(qty) || qty <= 0) {
+        if (price == null || !Number.isFinite(qty) || qty <= 0) {
           throw new Error("Paper: quote returned no usable price/quantity");
         }
         if (quote.completeFill === false) {
@@ -158,20 +175,25 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
         throw err;
       }
 
-      const fillPrice = result?.price
-        || result?.order?.price
-        || result?.averagePrice
-        || (direction === "YES" ? market.outcome1Price : market.outcome2Price)
-        || 0.5;
+      const orderId   = result?.id || result?.order?.id || null;
+      const fillPrice = orderFillPrice(result);
+      if (fillPrice == null) {
+        // The order went through but we can't price it. Record it as an error
+        // with the order id so it can be reconciled by hand; never guess.
+        const msg = `Order ${orderId || "(no id)"} accepted but Bayse returned no fill price — trade marked error, check it on Bayse`;
+        await d.failTradeAfterOrder(tradeId, { bayse_order_id: orderId, amount }, msg).catch(() => {});
+        console.error(`[Executor] LIVE ${user.chat_id} trade ${tradeId}: ${msg}`);
+        throw new Error(msg);
+      }
 
       trade = {
         mode:             "live",
         amount,
-        fill_price:       parseFloat(fillPrice) || 0.5,
+        fill_price:       fillPrice,
         quantity:         null,
         fee:              null,
         payout_per_share: null,
-        bayse_order_id:   result?.id || result?.order?.id || null,
+        bayse_order_id:   orderId,
       };
     }
 

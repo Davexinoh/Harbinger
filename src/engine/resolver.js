@@ -7,6 +7,31 @@ import { isLeader }         from "./leader.js";
 
 let timer = null;
 
+const UP_LABELS = ["YES", "UP"];
+
+// true / false once the market has a winner, null when it can't be decided.
+// Settles on the outcome ID that was bought. Label matching is kept only for
+// trades placed before outcome_id was recorded.
+export function didTradeWin(trade, market) {
+  const winnerId = market?.winningOutcomeId ?? market?.resolvedOutcomeId;
+  if (winnerId == null || winnerId === "") return null;
+  const winner = String(winnerId);
+
+  if (trade.outcome_id != null && trade.outcome_id !== "") {
+    return String(trade.outcome_id) === winner;
+  }
+
+  // Legacy trade: no outcome_id stored. Map the winner to a label and compare.
+  const o1Wins = winner === String(market.outcome1Id);
+  const o2Wins = winner === String(market.outcome2Id);
+  if (!o1Wins && !o2Wins) return null;
+  const winLabel  = ((o1Wins ? market.outcome1Label : market.outcome2Label) || "").toUpperCase();
+  const userLabel = (trade.outcome_label || trade.outcome || "").toUpperCase();
+  if (!winLabel || !userLabel) return null;
+  return userLabel === winLabel ||
+    (UP_LABELS.includes(userLabel) && UP_LABELS.includes(winLabel));
+}
+
 export function startResolver() {
   getPool().query(`
     UPDATE trades SET status='stale', resolved_at=NOW()
@@ -36,54 +61,34 @@ async function resolve() {
         const event  = await getEventById(pubKey, trade.event_id);
         if (!event) continue;
 
-        const markets = event?.markets || [];
-        const market  = markets.find(m => m.id === trade.market_id) || markets[0];
-        if (!market) continue;
+        const market = (event?.markets || []).find(m => String(m.id) === String(trade.market_id));
+        if (!market) {
+          // Never fall back to another market in the event: that settles the
+          // trade on someone else's result.
+          console.log(`[Resolver] Trade ${trade.id} — market not in event, skipping`);
+          continue;
+        }
 
         const status  = (market.status || event.status || "").toLowerCase();
         const settled = ["resolved", "settled", "closed", "completed"].some(s => status.includes(s));
         if (!settled) continue;
 
-        // Must have a winner to settle — don't guess
-        const winnerId = market.winningOutcomeId || market.resolvedOutcomeId;
-        if (!winnerId) {
-          console.log(`[Resolver] Trade ${trade.id} — settled but no winner yet, skipping`);
-          continue;
-        }
-
-        // Match our outcome to the winning outcome
-        // Check both label match and direct outcomeId match
-        const o1Wins = winnerId === market.outcome1Id;
-        const o2Wins = winnerId === market.outcome2Id;
-
-        // Determine which outcomeId user bought
-        // We stored the outcomeId in bayse_order_id? No — we stored outcome label (YES/NO)
-        // So match by label
-        const o1Label = (market.outcome1Label || "").toUpperCase();
-        const o2Label = (market.outcome2Label || "").toUpperCase();
-        const userLabel = (trade.outcome_label || trade.outcome || "").toUpperCase();
-
-        let won = null;
-        if (o1Wins) {
-          won = userLabel === o1Label ||
-            (["YES","UP"].includes(userLabel) && ["YES","UP"].includes(o1Label));
-        } else if (o2Wins) {
-          won = userLabel === o2Label ||
-            (["YES","UP"].includes(userLabel) && ["YES","UP"].includes(o2Label));
-        }
-
+        const won = didTradeWin(trade, market);
         if (won === null) {
-          console.log(`[Resolver] Trade ${trade.id} — cannot determine win/loss, skipping`);
+          console.log(`[Resolver] Trade ${trade.id} — no winner yet or can't match outcome, skipping`);
           continue;
         }
 
-        // P&L calculation
-        // On Bayse CLOB: if you buy YES at price p with amount A
-        // Win: you get back A / p (your stake + profit)
-        // Profit = A * (1-p) / p
-        // Loss: you lose your stake A
-        // Exact and fee-inclusive for paper trades; legacy estimate otherwise.
         const pnl = computePnl(trade, won);
+        if (pnl === null) {
+          await updateTrade(trade.id, {
+            status:      "error",
+            last_error:  "Settled as a win but trade has no fill price; P&L not computed",
+            resolved_at: new Date().toISOString(),
+          });
+          console.error(`[Resolver] Trade ${trade.id} — won but no fill price, marked error`);
+          continue;
+        }
 
         await updateTrade(trade.id, {
           status:      "resolved",
