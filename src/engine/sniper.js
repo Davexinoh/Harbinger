@@ -1,13 +1,14 @@
 import fetch from "node-fetch";
 import { executeTrade }    from "./executor.js";
-import { getActiveUsers, getOpenEventIds, getUser } from "../db/database.js";
+import { getActiveUsers, getOpenEventIds, getUser, claimCooldown } from "../db/database.js";
 import { decrypt }         from "../utils/encryption.js";
 import { sendTradeExecuted, sendTradeFailed } from "../bot/alerts.js";
 import { runBTC15mSignal } from "../signals/index.js";
-import { lastTradeTimes }  from "./engineLoop.js";
+import { MIN_TRADE_GAP_MS } from "./engineLoop.js";
+import { isLeader }        from "./leader.js";
+import { isHalted }        from "./killSwitch.js";
 
 const SNIPER_TICK_MS   = 10_000;
-const MIN_TRADE_GAP_MS = 5 * 60 * 1000;
 const FRESH_MAX_PRICE  = 0.58;
 const FRESH_MIN_PRICE  = 0.42;
 const MIN_BTC_SCORE    = 0.56;
@@ -57,6 +58,9 @@ export function stopSniper() {
 
 async function sniperTick() {
   try {
+    if (!isLeader()) return;
+    if (await isHalted()) return;
+
     const users = await getActiveUsers();
     if (!users.length) return;
 
@@ -100,11 +104,10 @@ async function sniperTick() {
         const excluded = await getOpenEventIds(user.chat_id);
         if (excluded.has(event.id)) continue;
 
-        const lastTrade = lastTradeTimes.get(user.chat_id) || 0;
-        if (Date.now() - lastTrade < MIN_TRADE_GAP_MS) continue;
-
         const fresh = await getUser(user.chat_id);
         if (!fresh?.engine_active) continue;
+
+        if (!(await claimCooldown(user.chat_id, MIN_TRADE_GAP_MS))) continue;
 
         try {
           const direction = dir === "UP" ? "YES" : "NO";
@@ -127,7 +130,6 @@ async function sniperTick() {
           const result = await executeTrade(fresh, match, signals);
 
           sniped.add(market.id);
-          lastTradeTimes.set(user.chat_id, Date.now());
 
           await sendTradeExecuted(fresh.chat_id, {
             title:        "SNIPE: " + event.title,
@@ -145,6 +147,10 @@ async function sniperTick() {
           );
 
         } catch (err) {
+          if (err?.blocked) {
+            console.log(`[Sniper] ${user.chat_id} — blocked: ${err.message}`);
+            continue;
+          }
           console.error(`[Sniper] ${user.chat_id} failed:`, err.message);
           await sendTradeFailed(user.chat_id, {
             composite: score,

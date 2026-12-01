@@ -3,6 +3,7 @@ import { getEventById }     from "../bayse/client.js";
 import { decrypt }          from "../utils/encryption.js";
 import { sendTradeSettled } from "../bot/alerts.js";
 import { computePnl }       from "./pnl.js";
+import { isLeader }         from "./leader.js";
 
 let timer = null;
 
@@ -25,6 +26,7 @@ export function stopResolver() {
 
 async function resolve() {
   try {
+    if (!isLeader()) return;
     const trades = await getOpenTrades();
     if (!trades.length) return;
 

@@ -2,7 +2,8 @@ import "dotenv/config";
 import express     from "express";
 import TelegramBot from "node-telegram-bot-api";
 
-import { initSchema }       from "./db/database.js";
+import { initSchema, getPool } from "./db/database.js";
+import { startLeaderElection, stopLeaderElection } from "./engine/leader.js";
 import { setBot }           from "./bot/alerts.js";
 import { registerCommands } from "./bot/commands.js";
 import { startEngine, stopEngine } from "./engine/engineLoop.js";
@@ -89,6 +90,10 @@ try {
   process.exit(1);
 }
 
+// Only the instance holding the advisory lock trades. The loops start on every
+// instance but each tick returns early unless this one is leader.
+await startLeaderElection(getPool);
+
 startEngine();
 startSniper();
 startResolver();
@@ -105,6 +110,7 @@ function shutdown(signal, code = 0) {
   console.log(`[Process] ${signal} — shutting down`);
 
   stopEngine();
+  stopLeaderElection().catch(() => {});
   bot.stopPolling({ cancel: true }).catch(() => {});
   server.close(() => process.exit(code));
 

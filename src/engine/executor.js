@@ -1,11 +1,31 @@
-import { placeOrder, getQuote, resolveOutcomeId } from "../bayse/client.js";
+import { placeOrder, getQuote, getWalletAssets, resolveOutcomeId } from "../bayse/client.js";
 import { decrypt }     from "../utils/encryption.js";
-import { insertTrade } from "../db/database.js";
+import {
+  claimTrade, finalizeTrade, failTrade, markTradeUncertain, getExposure,
+} from "../db/database.js";
 import { effectiveMode, MODE_PAPER } from "./tradingMode.js";
+import { evaluateRisk, riskConfig, ngnWallet } from "./riskGuard.js";
+import { isHalted } from "./killSwitch.js";
+
+// Thrown when a guard declines a trade. Callers treat it as a skip, not a failure.
+export class TradeBlocked extends Error {
+  constructor(reason) { super(reason); this.name = "TradeBlocked"; this.blocked = true; }
+}
 
 const inFlight = new Set();
 
-const defaultDeps = { placeOrder, getQuote, insertTrade, decrypt, env: process.env };
+const defaultDeps = {
+  placeOrder, getQuote, getWalletAssets,
+  claimTrade, finalizeTrade, failTrade, markTradeUncertain, getExposure,
+  isHalted: () => isHalted(),
+  decrypt, env: process.env,
+};
+
+// A 4xx from Bayse is a definite rejection: nothing was placed. Anything else
+// (timeout, 5xx, network) leaves the outcome unknown.
+function definitelyRejected(err) {
+  return /^Bayse 4\d\d\b/.test(err?.message || "");
+}
 
 export function sizeTrade(user, composite) {
   const threshold = parseFloat(user.threshold)        || 0.5;
@@ -36,6 +56,34 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
     const amount = sizeTrade(user, signals.composite);
     const mode   = effectiveMode(user, d.env);
 
+    // ── Guards: kill switch, daily-loss cap, balance cap ──
+    if (await d.isHalted()) throw new TradeBlocked("Kill switch is on — all trading halted");
+
+    const exposure = await d.getExposure(String(user.chat_id), mode);
+    let wallet = null;
+    if (mode !== MODE_PAPER) {
+      try { wallet = ngnWallet(await d.getWalletAssets(pubKey)); }
+      catch (err) { console.error(`[Executor] ${user.chat_id} balance read failed:`, err.message); }
+    }
+    const risk = evaluateRisk({ amount, mode, exposure, wallet, cfg: riskConfig(d.env) });
+    if (!risk.ok) throw new TradeBlocked(risk.reason);
+
+    // ── Reserve the row before touching Bayse. Postgres refuses a second
+    //    pending/open position in the same market, across every instance. ──
+    const tradeId = await d.claimTrade({
+      chat_id:       String(user.chat_id),
+      event_id:      event.id,
+      market_id:     market.id,
+      event_title:   event.title,
+      outcome_label: outcomeLabel || direction,
+      signal_source: signals.btc15m?.label || "composite",
+      side:          "BUY",
+      outcome:       direction,
+      amount,
+      mode,
+    });
+    if (tradeId == null) throw new TradeBlocked("Already holding a position in this market");
+
     const orderBody = {
       side:      "BUY",
       outcomeId: String(outcomeId),
@@ -53,39 +101,62 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
     let result;
 
     if (mode === MODE_PAPER) {
-      // Same request shape as the order, minus `type`. Quote is read-only.
-      const quote = await d.getQuote(pubKey, event.id, market.id, {
-        side:      "BUY",
-        outcomeId: String(outcomeId),
-        amount,
-        currency:  "NGN",
-      });
+      try {
+        // Same request shape as the order, minus `type`. Quote is read-only.
+        const quote = await d.getQuote(pubKey, event.id, market.id, {
+          side:      "BUY",
+          outcomeId: String(outcomeId),
+          amount,
+          currency:  "NGN",
+        });
 
-      if (quote?.tradeGoesOverMaxLiability) {
-        throw new Error("Paper: trade exceeds Bayse max liability — a live order would be rejected");
-      }
-      const price = parseFloat(quote?.price);
-      const qty   = parseFloat(quote?.quantity);
-      if (!Number.isFinite(price) || !Number.isFinite(qty) || qty <= 0) {
-        throw new Error("Paper: quote returned no usable price/quantity");
-      }
-      if (quote.completeFill === false) {
-        console.log(`[Executor] PAPER ${user.chat_id} — quote is a partial fill`);
-      }
+        if (quote?.tradeGoesOverMaxLiability) {
+          throw new Error("Paper: trade exceeds Bayse max liability — a live order would be rejected");
+        }
+        const price = parseFloat(quote?.price);
+        const qty   = parseFloat(quote?.quantity);
+        if (!Number.isFinite(price) || !Number.isFinite(qty) || qty <= 0) {
+          throw new Error("Paper: quote returned no usable price/quantity");
+        }
+        if (quote.completeFill === false) {
+          console.log(`[Executor] PAPER ${user.chat_id} — quote is a partial fill`);
+        }
 
-      result = { paper: true, quote };
-      trade = {
-        mode:             MODE_PAPER,
-        amount:           parseFloat(quote.amount) || amount,
-        fill_price:       price,
-        quantity:         qty,
-        fee:              parseFloat(quote.fee) || 0,
-        // Winning share pays 1 unit of the base currency: ₦100 for NGN.
-        payout_per_share: parseFloat(quote.currencyBaseMultiplier) || 100,
-        bayse_order_id:   null,
-      };
+        result = { paper: true, quote };
+        trade = {
+          mode:             MODE_PAPER,
+          amount:           parseFloat(quote.amount) || amount,
+          fill_price:       price,
+          quantity:         qty,
+          fee:              parseFloat(quote.fee) || 0,
+          // Winning share pays 1 unit of the base currency: ₦100 for NGN.
+          payout_per_share: parseFloat(quote.currencyBaseMultiplier) || 100,
+          bayse_order_id:   null,
+        };
+      } catch (err) {
+        // Paper never touches money, so any failure simply frees the market.
+        await d.failTrade(tradeId, "error", err.message).catch(() => {});
+        throw err;
+      }
     } else {
-      result = await d.placeOrder(pubKey, secKey, event.id, market.id, orderBody);
+      // Last check right before money moves.
+      if (await d.isHalted()) {
+        await d.failTrade(tradeId, "error", "halted before order").catch(() => {});
+        throw new TradeBlocked("Kill switch is on — all trading halted");
+      }
+      try {
+        result = await d.placeOrder(pubKey, secKey, event.id, market.id, orderBody);
+      } catch (err) {
+        if (definitelyRejected(err)) {
+          await d.failTrade(tradeId, "error", err.message).catch(() => {});
+        } else {
+          // Outcome unknown. Keep the row 'pending' so this market stays
+          // blocked and its stake counts against the daily cap.
+          await d.markTradeUncertain(tradeId, err.message).catch(() => {});
+          console.error(`[Executor] LIVE ${user.chat_id} order outcome UNKNOWN (trade ${tradeId}) — left pending`);
+        }
+        throw err;
+      }
 
       const fillPrice = result?.price
         || result?.order?.price
@@ -104,19 +175,10 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
       };
     }
 
-    await d.insertTrade({
-      chat_id:       String(user.chat_id),
-      event_id:      event.id,
-      market_id:     market.id,
-      event_title:   event.title,
-      outcome_label: outcomeLabel || direction,
-      signal_source: signals.btc15m?.label || "composite",
-      side:          "BUY",
-      outcome:       direction,
-      ...trade,
-    });
+    await d.finalizeTrade(tradeId, trade);
 
     return {
+      tradeId,
       result,
       amount:       trade.amount,
       direction,

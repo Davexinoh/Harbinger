@@ -1,19 +1,23 @@
 import { runAllSignals }             from "../signals/index.js";
 import { findMarket }                from "./scorer.js";
 import { executeTrade }              from "./executor.js";
-import { getActiveUsers, getOpenEventIds, getUser } from "../db/database.js";
+import { getActiveUsers, getOpenEventIds, getUser, claimCooldown } from "../db/database.js";
+import { isLeader }                  from "./leader.js";
+import { isHalted }                  from "./killSwitch.js";
 import { decrypt }                   from "../utils/encryption.js";
 import { sendTradeExecuted, sendTradeFailed } from "../bot/alerts.js";
 
-const TICK_MS          = 60_000;
-const MIN_TRADE_GAP_MS = 5 * 60 * 1000;
+const TICK_MS = 60_000;
+export const MIN_TRADE_GAP_MS = 5 * 60 * 1000;
 
 let timer       = null;
 let running     = false;
 let activeCount = 0;
 
-const locks          = new Map();
-const lastTradeTimes = new Map();
+// Stops one instance overlapping itself on a slow tick. Cross-instance and
+// cross-restart safety comes from the leader lock, the Postgres cooldown and
+// the unique index on open positions, not from this map.
+const locks = new Map();
 
 export function startEngine() {
   if (running) return;
@@ -32,11 +36,11 @@ export function getEngineStatus() {
   return { running, activeUsers: activeCount };
 }
 
-// Export so sniper can update cooldown
-export { lastTradeTimes };
-
 async function tick() {
   try {
+    if (!isLeader()) return;
+    if (await isHalted()) { console.log("[Engine] Kill switch on — skipping tick"); return; }
+
     const users = await getActiveUsers();
     activeCount = users.length;
     if (!users.length) return;
@@ -65,12 +69,6 @@ async function processUser(user, signals, pubKey) {
     const threshold = parseFloat(fresh.threshold) || 0.5;
     if (signals.composite < threshold) return;
 
-    const lastTrade = lastTradeTimes.get(user.chat_id) || 0;
-    if (Date.now() - lastTrade < MIN_TRADE_GAP_MS) {
-      console.log(`[Engine] ${user.chat_id} — cooldown active`);
-      return;
-    }
-
     const excluded  = await getOpenEventIds(fresh.chat_id);
     const preferred = fresh.preferred_category && fresh.preferred_category !== "all"
       ? fresh.preferred_category
@@ -82,7 +80,12 @@ async function processUser(user, signals, pubKey) {
       return;
     }
 
-    lastTradeTimes.set(user.chat_id, Date.now());
+    // Atomic, persisted cooldown. Claimed before the trade so a failing trade
+    // still waits out the gap instead of hammering Bayse.
+    if (!(await claimCooldown(user.chat_id, MIN_TRADE_GAP_MS))) {
+      console.log(`[Engine] ${user.chat_id} — cooldown active`);
+      return;
+    }
 
     const result = await executeTrade(fresh, match, signals);
 
@@ -98,6 +101,10 @@ async function processUser(user, signals, pubKey) {
     });
 
   } catch (err) {
+    if (err?.blocked) {
+      console.log(`[Engine] ${user.chat_id} — blocked: ${err.message}`);
+      return;
+    }
     console.error(`[Engine] ${user.chat_id} failed:`, err.message);
     await sendTradeFailed(user.chat_id, {
       composite: signals.composite,

@@ -47,6 +47,21 @@ Real-money trading needs two switches, both on:
 
 ---
 
+## Risk Guards
+
+Every trade, paper or live, passes these before Bayse is called:
+
+- **Kill switch.** `/halt` from a chat in `ADMIN_CHAT_IDS` stops all trading for everyone, on every instance, and survives restarts. `/unhalt` clears it. `KILL_SWITCH=1` halts at boot. If the switch can't be read, trading is treated as halted.
+- **Daily-loss cap.** Per user, per mode: realised loss in the last 24h, plus every open or pending stake counted as lost, plus the new trade, must stay within `DAILY_LOSS_LIMIT_NGN` (default ₦1,000).
+- **Balance cap (live).** The trade must be at most `MAX_BALANCE_PCT` (default 10%) of the NGN wallet's available balance, read from `GET /v1/wallet/assets`. Wagering must be `ACTIVE`. An unreadable balance blocks the trade.
+- **One position per market.** A trade row is reserved as `pending` before Bayse is called, and a unique index allows one pending or open row per user per market.
+- **Persisted cooldown.** The five-minute gap between trades is stored in Postgres and claimed atomically.
+- **Single leader.** A Postgres advisory lock makes one instance the leader; only it runs the engine, sniper and resolver.
+
+A live order that fails with a Bayse 4xx frees the market. Any other failure (timeout, 5xx) leaves the row `pending` with `last_error` set, because the order may have gone through. Check those rows against Bayse by hand.
+
+---
+
 ## What Users See
 
 Harbinger is entirely Telegram-native. No website, no dashboard.
@@ -58,6 +73,8 @@ Users connect their Bayse API keys through a guided flow. Keys are encrypted wit
 ## Commands
 
 `/start` `/connect` `/disconnect` `/setup` `/run` `/pause` `/resume` `/stop` `/status` `/signals` `/category` `/markets` `/trades` `/pnl` `/mode` `/paper` `/golive` `/cancel`
+
+Operator only: `/halt` `/unhalt`
 
 ---
 
@@ -93,15 +110,13 @@ npm run smoke -- <bayse_public_key>
 
 Worth stating plainly, since this engine moves real money:
 
-- **Risk limits in `.env.example` are not wired up.** Per-trade sizing lives as constants in `src/engine/executor.js`. There is no daily-loss or balance-percentage enforcement in code yet.
-- **Cooldown and dedupe state is in-memory.** A restart clears the five-minute trade gap and the sniper's already-hit set, so a crash loop can trade more often than intended.
-- **Exactly one instance may run per bot token.** Telegram allows a single `getUpdates` consumer, so a second replica produces a permanent 409 conflict.
+- **Exactly one instance may poll per bot token.** Telegram allows a single `getUpdates` consumer, so a second replica produces 409 conflicts. The advisory lock stops it trading twice, but not the polling conflict.
+- **Uncertain live orders need a manual check.** Rows left `pending` after a timeout or 5xx are not reconciled against Bayse automatically yet.
 
 ## Roadmap
 
 - **Community signal.** Crowd polls posted to Telegram groups during the warmup zone, feeding group consensus back into the composite as a fifth input, with a calibration record tracked over time. Designed, not yet built.
-- Persist cooldown and position state to Postgres.
-- Wire the risk limits in `.env.example` into the engine.
+- Reconcile `pending` live trades against `GET /v1/pm/orders`.
 
 ---
 

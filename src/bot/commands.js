@@ -6,6 +6,8 @@ import {
   getRecentTrades, getPnL,
 } from "../db/database.js";
 import { getEngineStatus }  from "../engine/engineLoop.js";
+import { isHalted, setHalted, isAdmin } from "../engine/killSwitch.js";
+import { riskConfig }       from "../engine/riskGuard.js";
 import {
   effectiveMode, liveTradingAllowed,
   MODE_LIVE, MODE_PAPER, GO_LIVE_PHRASE,
@@ -235,8 +237,12 @@ export function registerCommands(bot) {
   bot.onText(/\/status/, async msg => {
     const user   = await getUser(msg.chat.id);
     const engine = getEngineStatus();
-    const state  = user?.engine_active ? "ONLINE  ▶" : "OFFLINE  ◼";
+    const halted = await isHalted();
+    const state  = halted
+      ? "HALTED  ⛔ (operator kill switch)"
+      : user?.engine_active ? "ONLINE  ▶" : "OFFLINE  ◼";
     const cat    = user?.preferred_category || "all";
+    const risk   = riskConfig();
 
     return bot.sendMessage(msg.chat.id,
       `HARBINGER  //  status\n\n` +
@@ -246,6 +252,8 @@ export function registerCommands(bot) {
       `Threshold    ${user?.threshold || 0.6}\n` +
       `Max trade    ₦${user?.max_trade_amount || 200}\n` +
       `Category     ${cat}\n` +
+      `Loss cap     ₦${risk.dailyLossLimit.toFixed(0)} / 24h (worst case)\n` +
+      `Balance cap  ${(risk.maxBalancePct * 100).toFixed(0)}% per live trade\n` +
       `Active users ${engine.activeUsers}\n\n` +
       `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
       `→ /signals   live signal report\n` +
@@ -439,6 +447,33 @@ export function registerCommands(bot) {
       `can lose. Check your paper results in /pnl first.\n\n` +
       `To confirm, reply exactly:\n${GO_LIVE_PHRASE}\n\n` +
       `/cancel to stay on paper`
+    );
+  });
+
+  // /halt — operator kill switch. Stops every trade, paper and live, for
+  // every user, on every instance, and survives restarts.
+  bot.onText(/^\/halt\b/, async msg => {
+    if (!isAdmin(msg.chat.id)) return;
+    await setHalted(true, msg.chat.id);
+    console.log(`[Kill] HALT by ${msg.chat.id}`);
+    return bot.sendMessage(msg.chat.id,
+      `HARBINGER  //  HALTED\n\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
+      `Kill switch ON. No trades will be placed for anyone.\n` +
+      `Open positions are not touched.\n\n` +
+      `→ /unhalt to resume`
+    );
+  });
+
+  // /unhalt
+  bot.onText(/^\/unhalt\b/, async msg => {
+    if (!isAdmin(msg.chat.id)) return;
+    await setHalted(false, msg.chat.id);
+    console.log(`[Kill] UNHALT by ${msg.chat.id}`);
+    const stillEnv = await isHalted();
+    return bot.sendMessage(msg.chat.id, stillEnv
+      ? `Database switch cleared, but KILL_SWITCH is set in the environment.\nTrading stays halted until it's removed.`
+      : `HARBINGER  //  resumed\n\nKill switch OFF. Users with the engine on will trade again.`
     );
   });
 
