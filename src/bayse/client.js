@@ -78,6 +78,11 @@ export async function getPortfolio(pubKey) {
   return readRequest(pubKey, "/v1/pm/portfolio");
 }
 
+// Wallet balances. Read auth only (public key); moves nothing.
+export async function getWalletAssets(pubKey) {
+  return readRequest(pubKey, "/v1/wallet/assets");
+}
+
 export async function validateKeys(pubKey) {
   try {
     await readRequest(pubKey, "/v1/pm/portfolio");

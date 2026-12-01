@@ -14,17 +14,25 @@ const signals = { composite: 0.6, direction: "UP", btc15m: { label: "btc" } };
 
 let calls;
 function deps(env, overrides = {}) {
-  calls = { placeOrder: [], getQuote: [], insertTrade: [] };
+  calls = { placeOrder: [], getQuote: [], insertTrade: [], claim: [], fail: [], uncertain: [] };
   return {
     env,
     decrypt:     v => v,
+    isHalted:    async () => false,
+    getExposure: async () => ({ realisedNet24h: 0, openStake: 0 }),
+    getWalletAssets: async () => ({ assets: [
+      { symbol: "NGN", availableBalance: 50_000, wagerActivity: "ACTIVE" },
+    ] }),
+    claimTrade:  async t => { calls.claim.push(t); return 7; },
+    finalizeTrade: async (id, t) => { calls.insertTrade.push({ id, ...t }); },
+    failTrade:   async (id, status, e) => { calls.fail.push({ id, status, e }); },
+    markTradeUncertain: async (id, e) => { calls.uncertain.push({ id, e }); },
     placeOrder:  async (...a) => { calls.placeOrder.push(a); return { id: "ord-1", price: 0.51 }; },
     getQuote:    async (...a) => {
       calls.getQuote.push(a);
       return { price: 0.5125, quantity: 1.86, amount: 100, fee: 4.76,
                currencyBaseMultiplier: 100, completeFill: true, tradeGoesOverMaxLiability: false };
     },
-    insertTrade: async t => { calls.insertTrade.push(t); return { id: 1 }; },
     ...overrides,
   };
 }
@@ -85,4 +93,75 @@ test("both switches on places a real order", async () => {
 test("missing keys throws before anything is called", async () => {
   await assert.rejects(executeTrade(user({ bayse_sec_key: null }), match, signals, deps({})), /Missing keys/);
   assert.equal(calls.getQuote.length + calls.placeOrder.length, 0);
+});
+
+// ─── PR 1: risk guards ───────────────────────────────────────────────────────
+
+const LIVE = { TRADING_MODE: "live" };
+
+test("kill switch blocks before anything touches Bayse or the DB", async () => {
+  const d = deps(LIVE, { isHalted: async () => true });
+  await assert.rejects(executeTrade(user({ trading_mode: "live" }), match, signals, d),
+    e => e.blocked && /Kill switch/.test(e.message));
+  assert.equal(calls.claim.length + calls.placeOrder.length + calls.getQuote.length, 0);
+});
+
+test("kill switch flipped between claim and order frees the row, places nothing", async () => {
+  let n = 0;
+  const d = deps(LIVE, { isHalted: async () => ++n > 1 });
+  await assert.rejects(executeTrade(user({ trading_mode: "live" }), match, signals, d), e => e.blocked);
+  assert.equal(calls.placeOrder.length, 0);
+  assert.equal(calls.fail[0].status, "error");
+});
+
+test("daily-loss cap blocks (paper too)", async () => {
+  const d = deps({}, { getExposure: async () => ({ realisedNet24h: -900, openStake: 0 }) });
+  await assert.rejects(executeTrade(user(), match, signals, d), e => e.blocked && /Daily loss/.test(e.message));
+  assert.equal(calls.claim.length, 0);
+  assert.equal(calls.getQuote.length, 0);
+});
+
+test("live: unreadable balance blocks", async () => {
+  const d = deps(LIVE, { getWalletAssets: async () => { throw new Error("Bayse 500"); } });
+  await assert.rejects(executeTrade(user({ trading_mode: "live" }), match, signals, d), e => e.blocked && /Balance unreadable/.test(e.message));
+  assert.equal(calls.placeOrder.length, 0);
+});
+
+test("live: trade over balance cap blocks", async () => {
+  const d = deps(LIVE, { getWalletAssets: async () => ({ assets: [{ symbol: "NGN", availableBalance: 1000, wagerActivity: "ACTIVE" }] }) });
+  await assert.rejects(executeTrade(user({ trading_mode: "live" }), match, signals, d), e => e.blocked && /Balance cap/.test(e.message));
+  assert.equal(calls.placeOrder.length, 0);
+});
+
+test("existing position in the market blocks (claim returns null)", async () => {
+  const d = deps(LIVE, { claimTrade: async () => null });
+  await assert.rejects(executeTrade(user({ trading_mode: "live" }), match, signals, d), e => e.blocked && /Already holding/.test(e.message));
+  assert.equal(calls.placeOrder.length, 0);
+});
+
+test("live: Bayse 4xx marks the row error and frees the market", async () => {
+  const d = deps(LIVE, { placeOrder: async () => { throw new Error("Bayse 400: insufficient funds"); } });
+  await assert.rejects(executeTrade(user({ trading_mode: "live" }), match, signals, d), /Bayse 400/);
+  assert.deepEqual(calls.fail.map(f => [f.id, f.status]), [[7, "error"]]);
+  assert.equal(calls.uncertain.length, 0);
+});
+
+test("live: timeout leaves the row pending (outcome unknown)", async () => {
+  const d = deps(LIVE, { placeOrder: async () => { throw new Error("network timeout"); } });
+  await assert.rejects(executeTrade(user({ trading_mode: "live" }), match, signals, d), /timeout/);
+  assert.equal(calls.fail.length, 0);
+  assert.equal(calls.uncertain[0].id, 7);
+});
+
+test("paper quote failure frees the market", async () => {
+  const d = deps({}, { getQuote: async () => { throw new Error("Bayse quote 503"); } });
+  await assert.rejects(executeTrade(user(), match, signals, d), /503/);
+  assert.equal(calls.fail[0].status, "error");
+});
+
+test("row is claimed as the effective mode with the sized amount", async () => {
+  await executeTrade(user({ trading_mode: "live" }), match, signals, deps(LIVE));
+  assert.equal(calls.claim[0].mode, "live");
+  assert.equal(calls.claim[0].amount, sizeTrade(user(), 0.6));
+  assert.equal(calls.insertTrade[0].id, 7);
 });

@@ -80,10 +80,38 @@ export async function initSchema() {
       `ALTER TABLE trades ADD COLUMN IF NOT EXISTS payout_per_share REAL`,
       // Update existing users threshold to 0.50 if still at old default 0.60
       `UPDATE users SET threshold = 0.50 WHERE threshold = 0.60`,
+      // Risk guards. Cooldown lives in Postgres so a restart can't reset it.
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS last_trade_at TIMESTAMPTZ`,
+      `ALTER TABLE trades ADD COLUMN IF NOT EXISTS last_error TEXT`,
+      `CREATE TABLE IF NOT EXISTS system_state (
+         key        TEXT PRIMARY KEY,
+         value      TEXT NOT NULL,
+         updated_by TEXT,
+         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+       )`,
     ];
 
     for (const m of migrations) {
       try { await client.query(m); } catch (_) {}
+    }
+
+    // One pending-or-open position per user per market, enforced by Postgres.
+    // This is the dedupe: a second instance, a restart, or the engine and the
+    // sniper racing each other all hit the same unique index.
+    // If old duplicate open rows exist the index can't be built. Say so loudly
+    // rather than swallowing it: without it, dedupe falls back to the claim
+    // query alone.
+    try {
+      await client.query(`
+        CREATE UNIQUE INDEX IF NOT EXISTS trades_one_active_per_market
+        ON trades (chat_id, market_id)
+        WHERE status IN ('pending', 'open')
+      `);
+    } catch (err) {
+      console.error(
+        "[DB] Could not create trades_one_active_per_market (duplicate open trades?):",
+        err.message
+      );
     }
 
     console.log("[DB] Schema ready");
@@ -187,6 +215,100 @@ export async function getOpenEventIds(chatId) {
     [String(chatId)]
   );
   return new Set(r.rows.map(row => row.event_id));
+}
+
+// ─── Risk guards ──────────────────────────────────────────────────────────────
+
+// Atomic cooldown: succeeds for exactly one caller per user per gap, across
+// every instance. Returns true if this caller may trade now.
+export async function claimCooldown(chatId, gapMs) {
+  const r = await getPool().query(`
+    UPDATE users SET last_trade_at = NOW()
+    WHERE chat_id = $1
+      AND (last_trade_at IS NULL OR last_trade_at <= NOW() - ($2::int * INTERVAL '1 millisecond'))
+    RETURNING chat_id
+  `, [String(chatId), Math.round(gapMs)]);
+  return r.rowCount === 1;
+}
+
+// Reserve a trade row before Bayse is called. Returns the row id, or null if
+// this user already has a pending or open position in this market.
+export async function claimTrade(t) {
+  const r = await getPool().query(`
+    INSERT INTO trades
+      (chat_id, event_id, market_id, event_title, outcome_label,
+       signal_source, side, outcome, amount, status, mode)
+    SELECT $1::text, $2::text, $3::text, $4::text, $5::text,
+           $6::text, $7::text, $8::text, $9::real, 'pending', $10::text
+    WHERE NOT EXISTS (
+      SELECT 1 FROM trades
+      WHERE chat_id=$1::text AND market_id=$3::text AND status IN ('pending','open')
+    )
+    ON CONFLICT DO NOTHING
+    RETURNING id
+  `, [
+    t.chat_id, t.event_id, t.market_id, t.event_title,
+    t.outcome_label || null, t.signal_source || null,
+    t.side || "BUY", t.outcome, t.amount, t.mode || "live",
+  ]);
+  return r.rows[0]?.id ?? null;
+}
+
+// Pending → open once Bayse has quoted (paper) or filled (live).
+export async function finalizeTrade(id, t) {
+  await getPool().query(`
+    UPDATE trades SET
+      status='open', amount=$2, fill_price=$3, quantity=$4, fee=$5,
+      payout_per_share=$6, bayse_order_id=$7, executed_at=NOW()
+    WHERE id=$1
+  `, [id, t.amount, t.fill_price ?? null, t.quantity ?? null, t.fee ?? null,
+      t.payout_per_share ?? null, t.bayse_order_id || null]);
+}
+
+// status 'error': Bayse definitely refused, nothing was placed. The row stops
+// blocking the market. Leave a row 'pending' instead when the outcome is
+// unknown (timeout, 5xx): it keeps blocking re-entry until someone checks.
+export async function failTrade(id, status, error) {
+  await getPool().query(
+    "UPDATE trades SET status=$2, last_error=$3 WHERE id=$1",
+    [id, status, String(error || "").slice(0, 500)]
+  );
+}
+
+export async function markTradeUncertain(id, error) {
+  await getPool().query(
+    "UPDATE trades SET last_error=$2 WHERE id=$1",
+    [id, String(error || "").slice(0, 500)]
+  );
+}
+
+// Inputs to the daily-loss cap, per mode.
+export async function getExposure(chatId, mode) {
+  const r = await getPool().query(`
+    SELECT
+      COALESCE(SUM(pnl)    FILTER (WHERE status='resolved' AND resolved_at > NOW() - INTERVAL '24 hours'), 0) AS realised_net_24h,
+      COALESCE(SUM(amount) FILTER (WHERE status IN ('pending','open')), 0) AS open_stake
+    FROM trades
+    WHERE chat_id=$1 AND mode=$2
+  `, [String(chatId), mode]);
+  return {
+    realisedNet24h: parseFloat(r.rows[0]?.realised_net_24h) || 0,
+    openStake:      parseFloat(r.rows[0]?.open_stake)       || 0,
+  };
+}
+
+export async function getSystemState(key) {
+  const r = await getPool().query("SELECT * FROM system_state WHERE key=$1", [key]);
+  return r.rows[0] || null;
+}
+
+export async function setSystemState(key, value, by) {
+  await getPool().query(`
+    INSERT INTO system_state (key, value, updated_by, updated_at)
+    VALUES ($1, $2, $3, NOW())
+    ON CONFLICT (key) DO UPDATE
+      SET value=EXCLUDED.value, updated_by=EXCLUDED.updated_by, updated_at=NOW()
+  `, [key, value, by || null]);
 }
 
 export async function getPnL(chatId, mode = "live") {
