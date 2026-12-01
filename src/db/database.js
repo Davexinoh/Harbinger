@@ -1,4 +1,5 @@
 import pg from "pg";
+import { migrateLegacySecrets } from "./secretMigration.js";
 const { Pool } = pg;
 
 // Managed Postgres behind a public hostname (Render, Railway's public proxy,
@@ -112,6 +113,17 @@ export async function initSchema() {
         "[DB] Could not create trades_one_active_per_market (duplicate open trades?):",
         err.message
       );
+    }
+
+    // Re-encrypt any Bayse keys still in the legacy CBC format as GCM.
+    // Imported lazily so this module stays importable without ENCRYPTION_KEY.
+    // A failure here is logged and startup continues: decrypt() still reads
+    // CBC, so unmigrated rows keep working and the next start retries them.
+    try {
+      const enc = await import("../utils/encryption.js");
+      await migrateLegacySecrets((sql, params) => client.query(sql, params), enc);
+    } catch (err) {
+      console.error("[DB] Secret migration failed:", err.message);
     }
 
     console.log("[DB] Schema ready");
