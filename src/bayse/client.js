@@ -56,6 +56,24 @@ export async function placeOrder(pubKey, secKey, eventId, marketId, body) {
   return signedRequest(pubKey, secKey, "POST", path, body);
 }
 
+// Read-only price check. No signature: Bayse treats quotes as public, and the
+// public key is sent only so Bayse can personalise the profit estimate.
+// Places nothing and moves no money.
+export async function getQuote(pubKey, eventId, marketId, body) {
+  const path = `/v1/pm/events/${eventId}/markets/${marketId}/quote`;
+  const res  = await fetch(`${BASE}${path}`, {
+    method:  "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(pubKey ? { "X-Public-Key": pubKey } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`Bayse quote ${res.status}: ${text}`);
+  return JSON.parse(text);
+}
+
 export async function getPortfolio(pubKey) {
   return readRequest(pubKey, "/v1/pm/portfolio");
 }

@@ -2,6 +2,7 @@ import { getPool, updateTrade, getOpenTrades } from "../db/database.js";
 import { getEventById }     from "../bayse/client.js";
 import { decrypt }          from "../utils/encryption.js";
 import { sendTradeSettled } from "../bot/alerts.js";
+import { computePnl }       from "./pnl.js";
 
 let timer = null;
 
@@ -79,10 +80,8 @@ async function resolve() {
         // Win: you get back A / p (your stake + profit)
         // Profit = A * (1-p) / p
         // Loss: you lose your stake A
-        const fillPrice = trade.fill_price || 0.5;
-        const pnl = won
-          ? parseFloat((trade.amount * (1 - fillPrice) / fillPrice).toFixed(2))
-          : parseFloat((-trade.amount).toFixed(2));
+        // Exact and fee-inclusive for paper trades; legacy estimate otherwise.
+        const pnl = computePnl(trade, won);
 
         await updateTrade(trade.id, {
           status:      "resolved",
@@ -95,6 +94,7 @@ async function resolve() {
           outcome: trade.outcome_label || trade.outcome,
           amount:  trade.amount,
           pnl,
+          paper:   trade.mode === "paper",
         });
 
         console.log(`[Resolver] Trade ${trade.id} | ${won ? "WON" : "LOST"} | pnl:${pnl}`);

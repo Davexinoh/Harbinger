@@ -1,22 +1,23 @@
 {
   "name": "harbinger-bot",
   "version": "1.0.0",
-  "description": "Harbinger — Autonomous signal-to-trade engine for Bayse prediction markets",
+  "description": "Harbinger \u2014 Autonomous signal-to-trade engine for Bayse prediction markets",
   "main": "src/server.js",
   "type": "module",
   "scripts": {
     "start": "node src/server.js",
-    "dev":   "node --watch src/server.js",
-    "smoke": "node scripts/smoke-signals.js"
+    "dev": "node --watch src/server.js",
+    "smoke": "node scripts/smoke-signals.js",
+    "test": "node --test"
   },
   "dependencies": {
-    "cors":                   "^2.8.5",
-    "dotenv":                 "^16.4.5",
-    "express":                "^4.19.2",
-    "node-fetch":             "^3.3.2",
-    "node-telegram-bot-api":  "^0.66.0",
-    "pg":                     "^8.12.0",
-    "rss-parser":             "^3.13.0"
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "node-fetch": "^3.3.2",
+    "node-telegram-bot-api": "^0.66.0",
+    "pg": "^8.12.0",
+    "rss-parser": "^3.13.0"
   },
   "engines": {
     "node": "22.x"
