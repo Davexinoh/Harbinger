@@ -83,12 +83,23 @@ export async function getWalletAssets(pubKey) {
   return readRequest(pubKey, "/v1/wallet/assets");
 }
 
-export async function validateKeys(pubKey) {
+// Proves the key pair works with a signed, read-only call. Wallet assets moves
+// nothing. Unlike the old unsigned portfolio read, this fails on a wrong secret.
+//   { valid: true }
+//   { valid: false, rejected: true,  error }  Bayse said 401/403: bad keys
+//   { valid: false, rejected: false, error }  couldn't tell (network, 5xx)
+export async function validateKeys(pubKey, secKey, request = signedRequest) {
   try {
-    await readRequest(pubKey, "/v1/pm/portfolio");
+    await request(pubKey, secKey, "GET", "/v1/wallet/assets");
     return { valid: true };
   } catch (err) {
-    return { valid: false, error: err.message };
+    const status = Number((/^Bayse (\d{3})\b/.exec(err?.message || "") || [])[1]) || null;
+    if (status === 401 || status === 403) {
+      return { valid: false, rejected: true, status,
+               error: `Bayse rejected these keys (HTTP ${status}). Check the public and secret key are a matching, active pair.` };
+    }
+    return { valid: false, rejected: false, status,
+             error: "Couldn't reach Bayse to verify the keys. Nothing was saved." };
   }
 }
 

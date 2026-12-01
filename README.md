@@ -66,7 +66,7 @@ A live order that fails with a Bayse 4xx frees the market. Any other failure (ti
 
 Harbinger is entirely Telegram-native. No website, no dashboard.
 
-Users connect their Bayse API keys through a guided flow. Keys are encrypted with AES-256-CBC before storage and never logged. Once connected, users set a confidence threshold and maximum trade size, type `/run`, and the engine takes over — messaging on every trade with the market, the side, the size, and the signal breakdown behind it.
+Users connect their Bayse API keys through a guided flow. Keys are validated with a signed read-only Bayse call, encrypted with AES-256-GCM before storage, and never logged; the message carrying the secret key is deleted from the chat as soon as it is read. Once connected, users set a confidence threshold and maximum trade size, type `/run`, and the engine takes over — messaging on every trade with the market, the side, the size, and the signal breakdown behind it.
 
 ---
 

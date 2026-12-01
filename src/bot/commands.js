@@ -13,6 +13,9 @@ import {
   MODE_LIVE, MODE_PAPER, GO_LIVE_PHRASE,
 } from "../engine/tradingMode.js";
 
+// Matches "/connect" and "/connect@BotName", optionally followed by args.
+export const CONNECT_RE = /^\/connect(?:@\w+)?(?:\s|$)/;
+
 const CATEGORIES = ["sports", "crypto", "politics", "entertainment", "finance", "all"];
 
 const STEP = {
@@ -114,8 +117,8 @@ export function registerCommands(bot) {
     );
   });
 
-  // /connect
-  bot.onText(/\/connect/, async msg => {
+  // /connect — anchored so /disconnect (and "/connectx") don't trigger it.
+  bot.onText(CONNECT_RE, async msg => {
     await upsertUser(msg.chat.id, msg.from?.username);
     await updateUser(msg.chat.id, { setup_step: STEP.PUB });
     return bot.sendMessage(msg.chat.id,
@@ -510,12 +513,18 @@ export function registerCommands(bot) {
           `Now send your Bayse SECRET key.\n` +
           `Starts with sk_live_...\n\n` +
           `This key is encrypted and never\n` +
-          `exposed outside your engine.\n\n` +
+          `exposed outside your engine. Harbinger\n` +
+          `deletes your message as soon as it reads it.\n\n` +
           `/cancel to abort`
         );
       }
 
       case STEP.SEC: {
+        // Whatever was sent at this step may be a secret: take it out of the
+        // chat history straight away. Best effort — Telegram can refuse
+        // (message too old, missing rights) and that must not block setup.
+        bot.deleteMessage(chatId, msg.message_id).catch(() => {});
+
         if (!text.startsWith("sk_")) {
           return bot.sendMessage(chatId,
             `Invalid key format.\nMust start with sk_live_...\n\nTry again or /cancel to abort.`
@@ -524,8 +533,16 @@ export function registerCommands(bot) {
         const pub   = decrypt(user.bayse_pub_key);
         const check = await validateKeys(pub, text);
         if (!check.valid) {
+          // Step 1 already overwrote the public key, so a rejected pair must
+          // not leave the old secret paired with the new public key.
+          if (check.rejected) {
+            await updateUser(chatId, {
+              bayse_pub_key: null, bayse_sec_key: null, engine_active: 0, setup_step: null,
+            });
+          }
           return bot.sendMessage(chatId,
-            `Key validation failed.\n${check.error}\n\nCheck your keys and try /connect again.`
+            `Key validation failed.\n${check.error}\n\n` +
+            (check.rejected ? `No keys are stored now and the engine is off.\n→ /connect to start again.` : `Send the secret key again, or /cancel.`)
           );
         }
         await updateUser(chatId, { bayse_sec_key: encrypt(text), setup_step: null });
