@@ -15,3 +15,9 @@ test("legacy live trade without quantity keeps the old estimate", () => {
   assert.equal(computePnl({ amount: 100, fill_price: 0.5 }, true), 100);
   assert.equal(computePnl({ amount: 100, fill_price: 0.25 }, true), 300);
 });
+
+test("a win with no fill price is not priced (no 0.5 default)", () => {
+  assert.equal(computePnl({ amount: 100 }, true), null);
+  assert.equal(computePnl({ amount: 100, fill_price: 0 }, true), null);
+  assert.equal(computePnl({ amount: 100 }, false), -100);
+});
