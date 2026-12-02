@@ -7,6 +7,7 @@ import { effectiveMode, MODE_PAPER } from "./tradingMode.js";
 import { evaluateRisk, riskConfig, ngnWallet } from "./riskGuard.js";
 import { isHalted } from "./killSwitch.js";
 import { strategyConfig, quoteFeePerShare, computeEdge, componentRecord } from "./strategy.js";
+import { simulateTopOfBookFill } from "./fairValue.js";
 
 // Thrown when a guard declines a trade. Callers treat it as a skip, not a failure.
 export class TradeBlocked extends Error {
@@ -70,6 +71,14 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
     throw new TradeBlocked(`Edge ${ev.edge.toFixed(3)} ≤ MIN_EDGE ${cfg.minEdge}`);
   }
 
+  const isFV = ev.model === "fairvalue";
+  // Fair-value trades are paper-only until live execution is built and the
+  // paper record justifies it. This holds even with TRADING_MODE=live and a
+  // user who ran /golive.
+  if (isFV && effectiveMode(user, d.env) !== MODE_PAPER) {
+    throw new TradeBlocked("Fair-value strategy is paper-only; live execution is not built");
+  }
+
   const dedupeKey = `${user.chat_id}:${event.id}:${market.id}`;
   if (inFlight.has(dedupeKey)) throw new Error("Already in flight");
   inFlight.add(dedupeKey);
@@ -106,7 +115,7 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
       market_id:     market.id,
       event_title:   event.title,
       outcome_label: outcomeLabel || direction,
-      signal_source: signals.btc15m?.label || "composite",
+      signal_source: ev.signalSource || signals?.btc15m?.label || "composite",
       side:          "BUY",
       outcome:       direction,
       outcome_id:    String(outcomeId),
@@ -118,7 +127,8 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
       edge:                ev.edge,
       edge_fee_source:     ev.feeSource || "default",
       market_type:         ev.marketType,
-      signal_components:   componentRecord(ev, signals),
+      signal_components:   isFV ? fvRecord(ev) : componentRecord(ev, signals),
+      strategy:            isFV ? "fairvalue" : null,
     });
     if (tradeId == null) throw new TradeBlocked("Already holding a position in this market");
 
@@ -138,7 +148,38 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
     let trade;
     let result;
 
-    if (mode === MODE_PAPER) {
+    if (mode === MODE_PAPER && isFV) {
+      // Simulated against the book the decision saw: fills at the best ask
+      // only, capped at the size resting there. No quote call, no book walk.
+      const fill = simulateTopOfBookFill({
+        stake: amount, ask: ev.price, askSize: ev.askSize, feeRate: ev.feeRate,
+        feePct: cfg.feePct, payout: ev.payout || 100, minOrder: ev.minOrder || 100,
+      });
+      if (!fill.ok) {
+        const why = `Paper: ${fill.reason} (wanted ₦${amount})`;
+        await d.failTrade(tradeId, "skipped", why).catch(() => {});
+        throw new TradeBlocked(why);
+      }
+      const fillEdge = computeEdge(ev.modelProb, fill.price, fill.feePerShare);
+      result = { paper: true, simulated: "top_of_book", fill };
+      trade = {
+        mode:                MODE_PAPER,
+        amount:              fill.filled,
+        fill_price:          fill.price,
+        quantity:            fill.quantity,
+        fee:                 fill.fee,
+        payout_per_share:    fill.payout,
+        bayse_order_id:      null,
+        entry_price:         fill.price,
+        entry_fee_per_share: fill.feePerShare,
+        edge:                fillEdge,
+        edge_fee_source:     "book",
+        fill_shortfall:      fill.shortfall,
+      };
+      if (fill.shortfall > 0) {
+        console.log(`[Executor] PAPER ${user.chat_id} — top of book held ₦${fill.filled} of ₦${amount} (shortfall ₦${fill.shortfall})`);
+      }
+    } else if (mode === MODE_PAPER) {
       try {
         // Same request shape as the order, minus `type`. Quote is read-only.
         const quote = await d.getQuote(pubKey, event.id, market.id, {
@@ -248,9 +289,25 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
       mode:         trade.mode,
       fee:          trade.fee,
       fillPrice:    trade.fill_price,
+      shortfall:    trade.fill_shortfall ?? 0,
     };
 
   } finally {
     inFlight.delete(dedupeKey);
   }
+}
+
+// What a fair-value trade believed at entry (signal_components JSONB).
+export function fvRecord(ev) {
+  const r = (v, d = 6) => (Number.isFinite(v) ? Math.round(v * 10 ** d) / 10 ** d : null);
+  return {
+    model:      "fairvalue",
+    spot:       ev.spot, strike: ev.strike, strike_source: ev.strikeSource,
+    anchor:     ev.anchor, basis_bps: r(ev.basisBps, 2),
+    sigma:      r(ev.sigma, 5), tte_sec: r(ev.tteSec, 1),
+    p_up:       r(ev.pUp, 5), p_up_raw: r(ev.pUpRaw, 5),
+    edge_up:    r(ev.edgeUp, 5), edge_down: r(ev.edgeDown, 5),
+    ask:        ev.price, ask_size: ev.askSize, fee_rate: ev.feeRate,
+    arb:        !!ev.arb,
+  };
 }

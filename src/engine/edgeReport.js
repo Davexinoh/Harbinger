@@ -57,7 +57,11 @@ function summarize(rows) {
 export function summarizeEdge(rows) {
   const groups = new Map();
   for (const r of rows) {
-    const k = r.market_type || LEGACY;
+    // Fair-value trades are grouped apart from PR 4 composite trades on the
+    // same market type.
+    const k = r.market_type
+      ? (r.strategy === "fairvalue" ? `FV ${r.market_type}` : r.market_type)
+      : LEGACY;
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k).push(r);
   }

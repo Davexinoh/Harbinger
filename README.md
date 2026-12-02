@@ -62,6 +62,48 @@ Summarises settled **paper** trades by market type: trades (and distinct markets
 
 ---
 
+## Fair Value (crypto up/down, default strategy)
+
+Bayse's *BTC / ETH / SOL Up or Down* markets are now **priced**, not predicted (`src/engine/fairValue.js`, glue in `fairValueEngine.js`). A market resolves Up when the Chainlink 60-second TWAP at the end of the window is ≥ the TWAP at the start (the "price to beat"). Every engine tick, for every such market:
+
+```
+P(up) = Φ( ln(S_eff / K) / (σ · √τ_eff) ),  clamped to [0.01, 0.99]
+```
+
+- **K** (strike): `market.marketThreshold` → `event.eventThreshold` → "price to beat" in `market.rules` → Binance price at the window start if Bayse gives none.
+- **S_eff**: Binance spot converted into the strike's units. Spot is BTCUSDT on Binance; the strike is a Chainlink **USD** TWAP, which sits ~10–12 bps **below** Binance (USDT premium + venue). On a 15-minute window that alone is worth ~15pp of probability, so by default (`FV_STRIKE_MODE=basis`) the basis is measured at the window start from the Binance 1m kline ending there (typical price as a TWAP proxy) and `S_eff = S · K / K_binance_start`. No basis → no trade (`FV_REQUIRE_BASIS`).
+- **σ**: annualised realised vol of the last `FV_VOL_WINDOW_MIN` 1m Binance closes (zero-mean, 525,600 min/yr), floored at `VOL_FLOOR`.
+- **τ**: years to the window end (slug timestamp + `countdownType`, else `closingDate` + 60 s), shortened by the TWAP settlement: `τ − 2h/3` (h = 60 s).
+- **Decision**: both outcomes priced against the **best ask** in the NGN order book (`GET /v1/pm/books`), `edge = p − ask − fee/share` with Bayse's fee `feeRate·P·max(1−P, 0.5)` (`market.feePercentage`, 10% on 15m CLOB markets) turned into PR 4's fee-per-share. The larger edge above `MIN_EDGE` trades, **paper only**. AMM markets (the hourly ones) have no book: they are priced and logged for calibration, never traded.
+- **Complement**: `ask(UP) + ask(DOWN) + fees < 1` is logged as an arb. It is not traded (one position per market per user is enforced in Postgres).
+- **Paper fills** fill at the best ask only, capped at the size resting there; the shortfall is recorded on the trade (`requested_amount`, `fill_shortfall`).
+
+**Fill-realism log.** One `fv_decisions` row per market per tick, traded or not: time to expiry, spot, strike and its source, Binance anchor and basis, σ, fair p (basis-adjusted and raw), market mid, best bid/ask and size for both outcomes plus the top `FV_LOG_DEPTH` levels, book timestamp and age, both edges, complement cost, decision and reason. `fv_outcomes` stores each market's Bayse result and what Binance's own start→end move said. Pruned hourly to `FV_LOG_RETENTION_DAYS` and `FV_LOG_MAX_ROWS`.
+
+**`/fairvalue [days]`** (operator only): edge after fee by time-to-expiry bucket (p10/p50/p90, how often it beats the fee, how often it beats `MIN_EDGE`, ₦ resting at the ask), complement arbs, settled fair-value paper P&L and how much of the planned size the book could hold, calibration (fair-p buckets vs. actual up rate, logistic slope, Brier vs. the market's own mid), and the basis / resolution-source disagreement rate.
+
+The PR 4 composite and the BTC sniper only run with `LEGACY_COMPOSITE=on`.
+
+| var | default | |
+|---|---|---|
+| `FAIR_VALUE` | on | fair-value engine |
+| `LEGACY_COMPOSITE` | off | PR 4 composite + sniper |
+| `VOL_FLOOR` | 0.20 | annualised σ floor |
+| `FV_VOL_WINDOW_MIN` | 60 | 1m klines for σ |
+| `FV_STRIKE_MODE` | basis | `basis` or `raw` |
+| `FV_REQUIRE_BASIS` | on | no trade without a measured basis |
+| `FV_MIN_TTE_SEC` | 90 | no trades closer to the end |
+| `FV_MAX_QUOTE_AGE_MS` | 30000 | stale-book guard |
+| `FV_FULL_SIZE_EDGE` | 0.10 | edge that sizes at the user's max (half at `MIN_EDGE`) |
+| `FV_ASSETS` | BTC,ETH,SOL | |
+| `FV_BOOK_CURRENCY` | NGN | book read for decisions and the log |
+| `FV_LOG_DEPTH` | 3 | levels stored per side |
+| `FV_LOG_RETENTION_DAYS` | 14 | |
+| `FV_LOG_MAX_ROWS` | 100000 | hard cap |
+| `BINANCE_BASES` | api.binance.com, data-api.binance.vision | tried in order |
+
+---
+
 ## Paper Mode (default)
 
 Harbinger starts in **paper mode**. The engine runs every signal, picks every market and sizes every trade exactly as it would live, but instead of placing an order it asks Bayse for a **quote** — the real price, fee and share count — and records that as a paper trade. The resolver settles paper trades against real outcomes, so `/pnl` shows what the strategy would actually have made **after fees**.
@@ -102,7 +144,7 @@ Users connect their Bayse API keys through a guided flow. Keys are validated wit
 
 `/start` `/connect` `/disconnect` `/setup` `/run` `/pause` `/resume` `/stop` `/status` `/signals` `/category` `/markets` `/trades` `/pnl` `/mode` `/paper` `/golive` `/cancel`
 
-Operator only: `/halt` `/unhalt` `/edge`
+Operator only: `/halt` `/unhalt` `/edge` `/fairvalue`
 
 ---
 

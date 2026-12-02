@@ -7,7 +7,7 @@ import { runBTC15mSignal } from "../signals/index.js";
 import { MIN_TRADE_GAP_MS } from "./engineLoop.js";
 import { isLeader }        from "./leader.js";
 import { isHalted }        from "./killSwitch.js";
-import { evaluateMarket, strategyConfig } from "./strategy.js";
+import { evaluateMarket, strategyConfig, legacyCompositeEnabled } from "./strategy.js";
 
 const SNIPER_TICK_MS   = 10_000;
 const FRESH_MAX_PRICE  = 0.58;
@@ -58,6 +58,10 @@ export function sniperPlan(targets, btcSignal, cfg = strategyConfig()) {
 
 export function startSniper() {
   if (running) return;
+  if (!legacyCompositeEnabled()) {
+    console.log("[Sniper] Off — BTC up/down is priced by the fair-value engine (set LEGACY_COMPOSITE=on for the PR 4 sniper)");
+    return;
+  }
   running = true;
   console.log("[Sniper] Started — BTC 15m only, scanning every 10s");
   sniperTick();

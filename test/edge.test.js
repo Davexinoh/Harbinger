@@ -95,8 +95,9 @@ test("finalizeTrade keeps the claim's edge unless the quote overrides it", async
   await db.finalizeTrade(1, { amount: 100, fill_price: 0.51, edge: 0.05, edge_fee_source: "quote" });
   const { sql, params } = queries[0];
   assert.match(sql, /edge=COALESCE\(\$10, edge\)/);
-  assert.equal(params.length, 11);
+  assert.equal(params.length, 12);
   assert.equal(params[9], 0.05);
+  assert.match(sql, /fill_shortfall=COALESCE\(\$12, fill_shortfall\)/);
 });
 
 test("getSettledPaperTrades reads only resolved paper trades", async () => {
