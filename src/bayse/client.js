@@ -92,6 +92,29 @@ export async function getQuote(pubKey, eventId, marketId, body) {
   return JSON.parse(text);
 }
 
+// One order. Read auth (public key). GET returns the order object itself
+// (no { engine, order } wrapper, unlike POST). docs: /api-reference/pm/get-order
+export async function getOrder(pubKey, orderId) {
+  return readRequest(pubKey, `/v1/pm/orders/${encodeURIComponent(orderId)}`);
+}
+
+// The caller's orders, filtered. Read auth. Returns { orders: [...], ... }.
+// docs: /api-reference/pm/list-orders
+export async function listOrders(pubKey, { marketId, outcomeId, eventId, side, status, currency, page = 1, size = 20 } = {}) {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries({ marketId, outcomeId, eventId, side, status, currency, page, size })) {
+    if (v != null && v !== "") q.set(k, String(v));
+  }
+  return readRequest(pubKey, `/v1/pm/orders?${q}`);
+}
+
+// Cancel a resting order (write auth, signed). Used only to kill a remainder
+// that is still on the book after a live fair-value order.
+// docs: /api-reference/pm/cancel-order
+export async function cancelOrder(pubKey, secKey, orderId) {
+  return signedRequest(pubKey, secKey, "DELETE", `/v1/pm/orders/${encodeURIComponent(orderId)}`);
+}
+
 export async function getPortfolio(pubKey) {
   return readRequest(pubKey, "/v1/pm/portfolio");
 }

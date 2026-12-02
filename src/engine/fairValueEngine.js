@@ -243,7 +243,9 @@ export async function runFairValueTick(pubKey, deps = {}) {
       Object.assign(rec, { decision: "skip", reason: "no volatility estimate", ok: false });
     }
     rows.push(decisionRow(event, market, rec, nowMs, lcfg.currency));
-    if (rec.decision === "trade") decisions.push({ event, market, evaluation: rec });
+    // decidedAtMs = this tick's fv_decisions.ts, so a live order can be joined
+    // back to the decision row it acted on.
+    if (rec.decision === "trade") decisions.push({ event, market, evaluation: rec, decidedAtMs: nowMs });
   }
 
   try { await d.insertFvDecisions(rows); }

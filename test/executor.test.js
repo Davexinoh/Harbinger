@@ -27,6 +27,7 @@ function deps(env, overrides = {}) {
     env,
     decrypt:     v => v,
     isHalted:    async () => false,
+    isLiveKilled: async () => false,
     getExposure: async () => ({ realisedNet24h: 0, openStake: 0 }),
     getWalletAssets: async () => ({ assets: [
       { symbol: "NGN", availableBalance: 50_000, wagerActivity: "ACTIVE" },

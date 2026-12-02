@@ -8,6 +8,12 @@ import { evaluateRisk, riskConfig, ngnWallet } from "./riskGuard.js";
 import { isHalted } from "./killSwitch.js";
 import { strategyConfig, quoteFeePerShare, computeEdge, componentRecord } from "./strategy.js";
 import { simulateTopOfBookFill } from "./fairValue.js";
+import {
+  fvLiveGate, liveConfig, capStake, evaluateLiveCaps, checkQuote, limitPriceFor,
+  buildLiveOrder, parseOrderResponse, fillEdge, withLiveLock,
+  isLiveKilled, noteOrderError, noteOrderOk, tripLiveKill, checkLiveBreaches,
+} from "./liveExec.js";
+import { getLiveState, insertFvLiveOrder, updateFvLiveOrder, updateTrade } from "../db/database.js";
 
 // Thrown when a guard declines a trade. Callers treat it as a skip, not a failure.
 export class TradeBlocked extends Error {
@@ -21,6 +27,13 @@ const defaultDeps = {
   claimTrade, finalizeTrade, failTrade, failTradeAfterOrder, markTradeUncertain, getExposure,
   isHalted: () => isHalted(),
   decrypt, env: process.env,
+  // Live fair value (liveExec.js)
+  getLiveState, insertFvLiveOrder, updateFvLiveOrder, updateTrade,
+  isLiveKilled: () => isLiveKilled(),
+  noteOrderError: m => noteOrderError(m),
+  noteOrderOk: () => noteOrderOk(),
+  tripLiveKill: r => tripLiveKill(r),
+  checkLiveBreaches: () => checkLiveBreaches(),
 };
 
 // A 4xx from Bayse is a definite rejection: nothing was placed. Anything else
@@ -37,8 +50,15 @@ export function validPrice(v) {
 
 // Fill price from a Bayse order response only. Never the market's displayed
 // price and never a default: a guessed price makes P&L fiction.
+// Bayse's CLOB order carries avgFillPrice; its `price` is the LIMIT price, so
+// on a CLOB response `price` is never read as a fill. AMM `price` is the
+// average fill (docs.bayse.markets/api-reference/pm/place-order).
 export function orderFillPrice(result) {
-  for (const v of [result?.averagePrice, result?.price, result?.order?.averagePrice, result?.order?.price]) {
+  const clob = String(result?.engine || "").toUpperCase() === "CLOB";
+  const o = result?.order;
+  const candidates = [result?.avgFillPrice, o?.avgFillPrice, result?.averagePrice, o?.averagePrice];
+  if (!clob) candidates.push(result?.price, o?.price);
+  for (const v of candidates) {
     const p = validPrice(v);
     if (p != null) return p;
   }
@@ -72,18 +92,35 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
   }
 
   const isFV = ev.model === "fairvalue";
-  // Fair-value trades are paper-only until live execution is built and the
-  // paper record justifies it. This holds even with TRADING_MODE=live and a
-  // user who ran /golive.
-  if (isFV && effectiveMode(user, d.env) !== MODE_PAPER) {
-    throw new TradeBlocked("Fair-value strategy is paper-only; live execution is not built");
+  const live = effectiveMode(user, d.env) !== MODE_PAPER;
+  // Fair-value trades go live only with a third switch, FV_LIVE=on, on top of
+  // TRADING_MODE=live and the user's /golive (liveExec.js). Without it a
+  // /golive user gets no fair-value trades at all, as before.
+  if (isFV && live) {
+    const gate = fvLiveGate(user, d.env);
+    if (!gate.ok) {
+      throw new TradeBlocked(`Fair-value strategy is paper-only unless FV_LIVE=on (${gate.reasons.join("; ")})`);
+    }
   }
+  if (live && (await d.isLiveKilled())) {
+    throw new TradeBlocked("Live kill switch is on — live orders blocked (/livecheck, /liveresume)");
+  }
+  const lcfg = isFV && live ? liveConfig(d.env) : null;
 
   const dedupeKey = `${user.chat_id}:${event.id}:${market.id}`;
   if (inFlight.has(dedupeKey)) throw new Error("Already in flight");
   inFlight.add(dedupeKey);
 
+  // Live fair-value placements run one at a time: the global caps are
+  // read-then-act.
+  const serial = lcfg ? withLiveLock : fn => fn();
   try {
+    return await serial(() => runTrade());
+  } finally {
+    inFlight.delete(dedupeKey);
+  }
+
+  async function runTrade() {
     // Use direction from scorer edge analysis — not raw signal direction
     const direction = ev.direction;
 
@@ -92,8 +129,18 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
 
     // Sized on two-sided conviction (0.5 + |composite − 0.5|), not raw
     // bullishness, so a bearish trade is sized like a bullish one.
-    const amount = sizeTrade(user, ev.conviction ?? signals.composite);
+    let amount = sizeTrade(user, ev.conviction ?? signals.composite);
     const mode   = effectiveMode(user, d.env);
+
+    // ── Live fair value: hard caps, server-side ──
+    if (lcfg) {
+      const capped = capStake(amount, lcfg, ev.minOrder || 100);
+      if (capped == null) throw new TradeBlocked(`LIVE_MAX_STAKE_NGN ₦${lcfg.maxStake} is under the minimum order`);
+      amount = capped;
+      const st = await d.getLiveState({ tz: lcfg.dayTz, marketId: market.id });
+      const caps = evaluateLiveCaps({ amount, cfg: lcfg, state: st });
+      if (!caps.ok) throw new TradeBlocked(caps.reason);
+    }
 
     // ── Guards: kill switch, daily-loss cap, balance cap ──
     if (await d.isHalted()) throw new TradeBlocked("Kill switch is on — all trading halted");
@@ -234,9 +281,13 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
         if (!err?.blocked) await d.failTrade(tradeId, "error", err.message).catch(() => {});
         throw err;
       }
+    } else if (lcfg) {
+      ({ trade, result } = await placeFvLive({
+        d, user, pubKey, secKey, event, market, ev, outcomeId, direction, amount, tradeId, lcfg, cfg, match,
+      }));
     } else {
       // Last check right before money moves.
-      if (await d.isHalted()) {
+      if ((await d.isHalted()) || (await d.isLiveKilled())) {
         await d.failTrade(tradeId, "error", "halted before order").catch(() => {});
         throw new TradeBlocked("Kill switch is on — all trading halted");
       }
@@ -277,6 +328,7 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
     }
 
     await d.finalizeTrade(tradeId, trade);
+    if (lcfg) await d.checkLiveBreaches().catch(err => console.error("[Executor] breach check failed:", err.message));
 
     return {
       tradeId,
@@ -291,10 +343,156 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
       fillPrice:    trade.fill_price,
       shortfall:    trade.fill_shortfall ?? 0,
     };
-
-  } finally {
-    inFlight.delete(dedupeKey);
   }
+}
+
+// ─── Live fair-value order ──────────────────────────────────────────────────
+//
+// Row already claimed 'pending'. Quote → edge on the quote → limit price →
+// record → order → parse. Returns { trade, result } for an order that filled
+// (fully or partly); otherwise frees or holds the row and throws.
+async function placeFvLive({ d, user, pubKey, secKey, event, market, ev, outcomeId, direction, amount, tradeId, lcfg, cfg, match }) {
+  const free = (status, why) => d.failTrade(tradeId, status, why).catch(() => {});
+
+  let quote;
+  try {
+    quote = await d.getQuote(pubKey, event.id, market.id, {
+      side: "BUY", outcomeId: String(outcomeId), amount, currency: "NGN",
+    });
+  } catch (err) {
+    await free("error", `Live quote failed: ${err.message}`);
+    throw err;
+  }
+  const q = checkQuote(quote, { p: ev.modelProb, minEdge: cfg.minEdge });
+  if (!q.ok) {
+    await free("skipped", q.reason);
+    throw new TradeBlocked(q.reason);
+  }
+  const lim = limitPriceFor({
+    quotePrice: q.price, p: ev.modelProb, minEdge: cfg.minEdge, feeRate: ev.feeRate ?? null,
+    quoteFeeFraction: q.amount > 0 ? q.fee / q.amount : 0, tick: lcfg.tick,
+  });
+  if (!lim) {
+    const why = `No limit price keeps edge > MIN_EDGE ${cfg.minEdge} (quote ${q.price.toFixed(4)})`;
+    await free("skipped", why);
+    throw new TradeBlocked(why);
+  }
+  const body = buildLiveOrder({ outcomeId, amount, limit: lim.limit, tif: lcfg.tif });
+
+  // Record before the order: an order we can't track is not sent.
+  try {
+    await d.insertFvLiveOrder({
+      trade_id: tradeId, chat_id: String(user.chat_id), event_id: String(event.id),
+      market_id: String(market.id), outcome_id: String(outcomeId), direction,
+      decided_at: match?.decidedAtMs ?? null,
+      model_prob: ev.modelProb, fee_rate: ev.feeRate ?? null,
+      decision_ask: ev.price ?? null, decision_ask_size: ev.askSize ?? null, decision_edge: ev.edge,
+      quote_price: q.price, quote_qty: q.qty, quote_fee: q.fee, quote_amount: q.amount,
+      quote_complete: q.completeFill, quote_edge: q.edge,
+      limit_price: lim.limit, time_in_force: lcfg.tif, requested_amount: amount,
+      order_status: "submitting",
+    });
+  } catch (err) {
+    await free("error", `Could not record live order: ${err.message}`);
+    throw err;
+  }
+
+  // Last check right before money moves.
+  if ((await d.isHalted()) || (await d.isLiveKilled())) {
+    await free("error", "halted before order");
+    await d.updateFvLiveOrder(tradeId, { order_status: "not_sent" }).catch(() => {});
+    throw new TradeBlocked("Kill switch is on — order not sent");
+  }
+
+  console.log(
+    `[Executor] LIVE-FV ${user.chat_id} → "${event.title.slice(0, 40)}" | ${direction} | ` +
+    `₦${amount} LIMIT ${lim.limit} ${lcfg.tif} | quote ${q.price.toFixed(4)} edge ${q.edge.toFixed(3)}`
+  );
+
+  let result;
+  try {
+    result = await d.placeOrder(pubKey, secKey, event.id, market.id, body);
+  } catch (err) {
+    if (definitelyRejected(err)) {
+      await free("error", err.message);
+      await d.updateFvLiveOrder(tradeId, { order_status: "rejected", last_error: err.message }).catch(() => {});
+    } else {
+      // Outcome unknown: row stays 'pending' (market blocked, stake counted);
+      // the reconciler looks the order up by market + outcome.
+      await d.markTradeUncertain(tradeId, err.message).catch(() => {});
+      await d.updateFvLiveOrder(tradeId, { order_status: "unknown", last_error: err.message }).catch(() => {});
+      console.error(`[Executor] LIVE-FV ${user.chat_id} order outcome UNKNOWN (trade ${tradeId}) — left pending`);
+    }
+    await d.noteOrderError(err.message);
+    throw err;
+  }
+
+  const parsed = parseOrderResponse(result, { requested: amount, payout: 100, feeRate: ev.feeRate ?? null });
+  const fe = fillEdge(ev.modelProb, parsed);
+  await d.updateFvLiveOrder(tradeId, {
+    order_id: parsed.id, order_status: parsed.status || parsed.kind, engine: parsed.engine,
+    filled_amount: parsed.filledAmount, avg_fill_price: parsed.avgFillPrice, fee: parsed.fee,
+    quantity: parsed.quantity, quantity_source: parsed.quantitySource, fill_edge: fe, raw: result,
+  }).catch(err => console.error(`[Executor] LIVE-FV record update failed:`, err.message));
+  if (parsed.anomalies?.length) {
+    await d.tripLiveKill(`trade ${tradeId}: ${parsed.anomalies.join("; ")}`);
+  }
+  const oid = parsed.id || "(no id)";
+
+  switch (parsed.kind) {
+    case "rejected": {
+      const msg = `Bayse rejected live order ${oid}`;
+      await free("error", msg);
+      await d.noteOrderError(msg);
+      throw new Error(msg);
+    }
+    case "unpriced": {
+      // PR 3 fail-closed: never open on a guessed price. The row stays
+      // 'pending' (market blocked, stake counted) and the reconciler asks
+      // Bayse for the order until it is priced or gives up and marks it error.
+      const msg = `Order ${oid} accepted but Bayse returned no fill price (${parsed.why}) — held pending, reconciling`;
+      await d.markTradeUncertain(tradeId, msg).catch(() => {});
+      await d.updateTrade(tradeId, { bayse_order_id: parsed.id }).catch(() => {});
+      await d.updateFvLiveOrder(tradeId, { order_status: "unpriced" }).catch(() => {});
+      await d.noteOrderError(msg);
+      console.error(`[Executor] LIVE-FV ${user.chat_id} trade ${tradeId}: ${msg}`);
+      throw new Error(msg);
+    }
+    case "no_fill": {
+      await d.noteOrderOk();
+      const why = `Live ${lcfg.tif} order ${oid} found nothing at limit ${lim.limit}; nothing filled`;
+      await free("skipped", why);
+      throw new TradeBlocked(why);
+    }
+    case "resting": {
+      await d.noteOrderOk();
+      await d.updateTrade(tradeId, { bayse_order_id: parsed.id }).catch(() => {});
+      throw new TradeBlocked(`Live order ${oid} accepted (${parsed.status}), not filled yet — reconciling`);
+    }
+    default: break; // filled / partial
+  }
+
+  await d.noteOrderOk();
+  if (parsed.kind === "partial" || parsed.shortfall > 0) {
+    console.log(`[Executor] LIVE-FV ${user.chat_id} partial: ₦${parsed.filledAmount} of ₦${amount} (${parsed.status})`);
+  }
+  return {
+    result,
+    trade: {
+      mode:                "live",
+      amount:              parsed.filledAmount,
+      fill_price:          parsed.avgFillPrice,
+      quantity:            parsed.quantity,
+      fee:                 parsed.fee,
+      payout_per_share:    100,
+      bayse_order_id:      parsed.id,
+      entry_price:         parsed.avgFillPrice,
+      entry_fee_per_share: parsed.fee / (parsed.quantity * 100),
+      edge:                fe,
+      edge_fee_source:     "fill",
+      fill_shortfall:      parsed.shortfall ?? 0,
+    },
+  };
 }
 
 // What a fair-value trade believed at entry (signal_components JSONB).
