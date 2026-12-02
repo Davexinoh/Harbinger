@@ -74,7 +74,7 @@ P(up) = Φ( ln(S_eff / K) / (σ · √τ_eff) ),  clamped to [0.01, 0.99]
 - **S_eff**: Binance spot converted into the strike's units. Spot is BTCUSDT on Binance; the strike is a Chainlink **USD** TWAP, which sits ~10–12 bps **below** Binance (USDT premium + venue). On a 15-minute window that alone is worth ~15pp of probability, so by default (`FV_STRIKE_MODE=basis`) the basis is measured at the window start from the Binance 1m kline ending there (typical price as a TWAP proxy) and `S_eff = S · K / K_binance_start`. No basis → no trade (`FV_REQUIRE_BASIS`).
 - **σ**: annualised realised vol of the last `FV_VOL_WINDOW_MIN` 1m Binance closes (zero-mean, 525,600 min/yr), floored at `VOL_FLOOR`.
 - **τ**: years to the window end (slug timestamp + `countdownType`, else `closingDate` + 60 s), shortened by the TWAP settlement: `τ − 2h/3` (h = 60 s).
-- **Decision**: both outcomes priced against the **best ask** in the NGN order book (`GET /v1/pm/books`), `edge = p − ask − fee/share` with Bayse's fee `feeRate·P·max(1−P, 0.5)` (`market.feePercentage`, 10% on 15m CLOB markets) turned into PR 4's fee-per-share. The larger edge above `MIN_EDGE` trades, **paper only**. AMM markets (the hourly ones) have no book: they are priced and logged for calibration, never traded.
+- **Decision**: both outcomes priced against the **best ask** in the NGN order book (`GET /v1/pm/books`), `edge = p − ask − fee/share` with Bayse's fee `feeRate·P·max(1−P, 0.5)` (`market.feePercentage`, 10% on 15m CLOB markets) turned into PR 4's fee-per-share. The larger edge above `MIN_EDGE` trades: paper by default, live only behind `FV_LIVE=on` (see below). AMM markets (the hourly ones) have no book: they are priced and logged for calibration, never traded.
 - **Complement**: `ask(UP) + ask(DOWN) + fees < 1` is logged as an arb. It is not traded (one position per market per user is enforced in Postgres).
 - **Paper fills** fill at the best ask only, capped at the size resting there; the shortfall is recorded on the trade (`requested_amount`, `fill_shortfall`).
 
@@ -101,6 +101,34 @@ The PR 4 composite and the BTC sniper only run with `LEGACY_COMPOSITE=on`.
 | `FV_LOG_RETENTION_DAYS` | 14 | |
 | `FV_LOG_MAX_ROWS` | 100000 | hard cap |
 | `BINANCE_BASES` | api.binance.com, data-api.binance.vision | tried in order |
+
+### Live fair-value execution (off by default)
+
+`src/engine/liveExec.js`. A fair-value trade places a real order only when **all three** hold: `TRADING_MODE=live`, `FV_LIVE=on`, and the user has run `/golive`. With `FV_LIVE` unset a `/golive` user gets no fair-value trades at all.
+
+Each live order:
+
+1. **Caps, server-side, before the row is claimed** (all live trades on the server, not per user; "today" is the calendar day in `LIVE_DAY_TZ`): stake cut to `LIVE_MAX_STAKE_NGN`; one live position per market; at most `LIVE_MAX_OPEN` pending/open; realised loss today + stake at risk + this stake ≤ `LIVE_DAILY_LOSS_CAP_NGN`. The PR 1 guards (`DAILY_LOSS_LIMIT_NGN`, `MAX_BALANCE_PCT`) still apply; the tighter wins. Live placements are serialised so two users can't race past a global cap.
+2. **Quote** (`POST …/quote`, public) for the exact stake. Edge is recomputed on the quoted average price and Bayse's own fee (`p − price − fee/(quantity·100)`); ≤ `MIN_EDGE` aborts and frees the market.
+3. **LIMIT order, `timeInForce` FAK** (fill-and-kill; `LIVE_TIF=FOK` for all-or-nothing) at `L = min(quote rounded up to the 0.01 tick, highest tick where p − L − fee/share(L) > MIN_EDGE)`. Even a fill entirely at the limit keeps the edge above `MIN_EDGE`. Nothing rests on the book.
+4. **Parse** the response: `order.avgFillPrice` (never `order.price`, which is the limit on CLOB), `filledSize`, `fee`, `quantity`, `status`. Filled or partly filled → position opened on what filled, shortfall recorded. Nothing filled → skipped. Rejected → error. Filled but no fill price, or no filled size/status → **fail closed**: never opened, row held `pending` (market blocked, stake counted) for the reconciler. Timeout/5xx → row held `pending`, order looked up later.
+5. **Record** in `fv_live_orders` (one row per order, keyed by trade): the decision it acted on (`decided_at` = that tick's `fv_decisions.ts`, plus ask, size, edge), the quote and its edge, the limit, and Bayse's fill and the edge actually captured.
+
+**Reconciler** (every resolver tick): polls `GET /v1/pm/orders/{id}` for orders that weren't final (or finds a timed-out submit with `GET /v1/pm/orders?marketId&outcomeId`), opens/updates the trade on the real fill, cancels any remainder still resting after `LIVE_RESTING_CANCEL_SEC`, and after 10 minutes marks anything still unpriced or missing as `error` and alerts the admins.
+
+**Live kill switch** (`system_state.live_kill`) trips on: realised live loss today ≥ `LIVE_DAILY_LOSS_CAP_NGN`; more open than `LIVE_MAX_OPEN`; Bayse filling more than was sent; 3 consecutive order errors. It blocks every live order (fair value and composite), leaves paper and the fair-value log running, and alerts every `ADMIN_CHAT_IDS` chat. `/liveresume` clears it. Unreadable → treated as on.
+
+**`/livecheck`** (operator only): the three gates, both kill switches and the error streak, every cap, today's live P&L, open positions and loss headroom, and whether fair-value live is armed.
+
+| var | default | |
+|---|---|---|
+| `FV_LIVE` | off | third live gate for fair value |
+| `LIVE_MAX_STAKE_NGN` | 1000 | per order |
+| `LIVE_DAILY_LOSS_CAP_NGN` | 5000 | realised today + at risk |
+| `LIVE_MAX_OPEN` | 3 | pending + open live positions |
+| `LIVE_TIF` | FAK | `FAK` or `FOK` only |
+| `LIVE_RESTING_CANCEL_SEC` | 60 | cancel a remainder still resting |
+| `LIVE_DAY_TZ` | Africa/Lagos | day boundary for the daily cap |
 
 ---
 
@@ -144,7 +172,7 @@ Users connect their Bayse API keys through a guided flow. Keys are validated wit
 
 `/start` `/connect` `/disconnect` `/setup` `/run` `/pause` `/resume` `/stop` `/status` `/signals` `/category` `/markets` `/trades` `/pnl` `/mode` `/paper` `/golive` `/cancel`
 
-Operator only: `/halt` `/unhalt` `/edge` `/fairvalue`
+Operator only: `/halt` `/unhalt` `/edge` `/fairvalue` `/livecheck` `/liveresume`
 
 ---
 

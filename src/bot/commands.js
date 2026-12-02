@@ -4,7 +4,9 @@ import { runAllSignals }    from "../signals/index.js";
 import {
   upsertUser, getUser, updateUser,
   getRecentTrades, getPnL, getSettledPaperTrades, getFvReportData,
+  getLiveState, getLiveUserCounts,
 } from "../db/database.js";
+import { liveConfig, liveKillState, clearLiveKill, formatLiveCheck } from "../engine/liveExec.js";
 import { summarizeEdge, formatEdgeReport } from "../engine/edgeReport.js";
 import { summarizeFairValue, formatFairValueReport } from "../engine/fvReport.js";
 import { strategyConfig } from "../engine/strategy.js";
@@ -512,6 +514,38 @@ export function registerCommands(bot) {
     } catch (err) {
       return bot.sendMessage(msg.chat.id, `Fair-value report failed: ${err.message}`);
     }
+  });
+
+  // /livecheck — operator only. Every switch between fair value and a real
+  // order: the three gates, both kill switches, the caps, today's live P&L.
+  bot.onText(/^\/livecheck\b/, async msg => {
+    if (!isAdmin(msg.chat.id)) return;
+    try {
+      const cfg = liveConfig();
+      const [admin, users, globalHalted, kill, state] = await Promise.all([
+        getUser(msg.chat.id), getLiveUserCounts(), isHalted(), liveKillState(),
+        getLiveState({ tz: cfg.dayTz }),
+      ]);
+      const text = formatLiveCheck({
+        admin, users, globalHalted, kill, state,
+        minEdge: strategyConfig().minEdge, risk: riskConfig(),
+      });
+      return bot.sendMessage(msg.chat.id, text.slice(0, 4000));
+    } catch (err) {
+      return bot.sendMessage(msg.chat.id, `Live check failed: ${err.message}`);
+    }
+  });
+
+  // /liveresume — operator only. Clears the live kill switch and the order
+  // error streak. A cap still breached trips it again within a minute.
+  bot.onText(/^\/liveresume\b/, async msg => {
+    if (!isAdmin(msg.chat.id)) return;
+    await clearLiveKill(msg.chat.id);
+    console.log(`[Live] kill switch cleared by ${msg.chat.id}`);
+    return bot.sendMessage(msg.chat.id,
+      `HARBINGER  //  live kill cleared\n\n` +
+      `Live orders may resume if every gate is on.\n` +
+      `A cap that is still breached trips it again.\n\n→ /livecheck`);
   });
 
   // /cancel

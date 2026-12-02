@@ -84,6 +84,54 @@ export const FV_DDL = [
    )`,
 ];
 
+// Live fair-value orders (engine/liveExec.js): one row per live order, keyed
+// by its trade. Holds the decision it acted on (decided_at joins
+// fv_decisions on market_id + ts), the quote, the limit sent, and the fill as
+// Bayse reported it, so fill realism can be measured against paper.
+export const LIVE_DDL = [
+  `CREATE TABLE IF NOT EXISTS fv_live_orders (
+     trade_id          INTEGER PRIMARY KEY,
+     chat_id           TEXT,
+     event_id          TEXT,
+     market_id         TEXT NOT NULL,
+     outcome_id        TEXT,
+     direction         TEXT,
+     decided_at        TIMESTAMPTZ,
+     model_prob        REAL,
+     fee_rate          REAL,
+     decision_ask      REAL,
+     decision_ask_size REAL,
+     decision_edge     REAL,
+     quote_price       REAL,
+     quote_qty         REAL,
+     quote_fee         REAL,
+     quote_amount      REAL,
+     quote_complete    BOOLEAN,
+     quote_edge        REAL,
+     limit_price       REAL,
+     time_in_force     TEXT,
+     requested_amount  REAL,
+     order_id          TEXT,
+     order_status      TEXT,
+     engine            TEXT,
+     filled_amount     REAL,
+     avg_fill_price    REAL,
+     fee               REAL,
+     quantity          REAL,
+     quantity_source   TEXT,
+     fill_edge         REAL,
+     attempts          INTEGER NOT NULL DEFAULT 0,
+     last_error        TEXT,
+     raw               JSONB,
+     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
+  `CREATE INDEX IF NOT EXISTS fv_live_orders_status ON fv_live_orders (order_status)`,
+];
+
+// Order states the reconciler keeps polling. Everything else is final.
+export const LIVE_OPEN_ORDER_STATES = ["submitting", "unknown", "pending", "open", "partial_filled", "unpriced"];
+
 export const FV_COLUMNS = [
   "ts", "event_id", "market_id", "market_type", "asset", "engine", "window_start", "window_end",
   "tte_sec", "spot", "strike", "strike_source", "anchor", "basis_bps", "sigma", "sigma_raw", "vol_n",
@@ -196,6 +244,7 @@ export async function initSchema() {
       `ALTER TABLE trades ADD COLUMN IF NOT EXISTS requested_amount REAL`,
       `ALTER TABLE trades ADD COLUMN IF NOT EXISTS fill_shortfall REAL`,
       ...FV_DDL,
+      ...LIVE_DDL,
     ];
 
     for (const m of migrations) {
@@ -452,6 +501,108 @@ export async function setSystemState(key, value, by) {
     ON CONFLICT (key) DO UPDATE
       SET value=EXCLUDED.value, updated_by=EXCLUDED.updated_by, updated_at=NOW()
   `, [key, value, by || null]);
+}
+
+// Atomic +1 on a numeric system_state value. Returns the new value.
+export async function bumpSystemCounter(key) {
+  const r = await getPool().query(`
+    INSERT INTO system_state (key, value, updated_by, updated_at)
+    VALUES ($1, '1', 'auto', NOW())
+    ON CONFLICT (key) DO UPDATE
+      SET value = (COALESCE(NULLIF(system_state.value, '')::int, 0) + 1)::text,
+          updated_by = 'auto', updated_at = NOW()
+    RETURNING value
+  `, [key]);
+  return parseInt(r.rows[0]?.value, 10);
+}
+
+// ─── Live caps (engine/liveExec.js) ──────────────────────────────────────────
+
+// Pure: SQL for the live-cap state. Every live trade on the server counts
+// (not just fair value, not per user). "Today" starts at local midnight in tz.
+export function liveStateSql() {
+  const today = `(date_trunc('day', NOW() AT TIME ZONE $1) AT TIME ZONE $1)`;
+  return `
+    SELECT
+      COUNT(*) FILTER (WHERE status IN ('pending','open'))::int                         AS open_count,
+      COALESCE(SUM(amount) FILTER (WHERE status IN ('pending','open')), 0)               AS open_stake,
+      COALESCE(SUM(pnl) FILTER (WHERE status='resolved' AND resolved_at >= ${today}), 0) AS realised_today,
+      COUNT(*) FILTER (WHERE status='resolved' AND resolved_at >= ${today})::int         AS settled_today,
+      COUNT(*) FILTER (WHERE executed_at >= ${today})::int                               AS placed_today,
+      COUNT(*) FILTER (WHERE status IN ('pending','open') AND market_id = $2::text)::int AS market_open
+    FROM trades
+    WHERE mode='live'
+  `;
+}
+
+export async function getLiveState({ tz = "Africa/Lagos", marketId = null } = {}, query = (t, p) => getPool().query(t, p)) {
+  const r = await query(liveStateSql(), [tz, marketId]);
+  const row = r.rows[0] || {};
+  return {
+    openCount:     parseInt(row.open_count, 10) || 0,
+    openStake:     parseFloat(row.open_stake) || 0,
+    realisedToday: parseFloat(row.realised_today) || 0,
+    settledToday:  parseInt(row.settled_today, 10) || 0,
+    placedToday:   parseInt(row.placed_today, 10) || 0,
+    marketOpen:    parseInt(row.market_open, 10) || 0,
+  };
+}
+
+export async function getLiveUserCounts() {
+  const r = await getPool().query(`
+    SELECT COUNT(*) FILTER (WHERE trading_mode='live')::int                       AS live,
+           COUNT(*) FILTER (WHERE trading_mode='live' AND engine_active=1)::int   AS live_active
+    FROM users
+  `);
+  return { live: r.rows[0]?.live || 0, liveActive: r.rows[0]?.live_active || 0 };
+}
+
+const LIVE_ORDER_COLS = [
+  "trade_id", "chat_id", "event_id", "market_id", "outcome_id", "direction", "decided_at",
+  "model_prob", "fee_rate", "decision_ask", "decision_ask_size", "decision_edge",
+  "quote_price", "quote_qty", "quote_fee", "quote_amount", "quote_complete", "quote_edge",
+  "limit_price", "time_in_force", "requested_amount", "order_id", "order_status", "engine",
+  "filled_amount", "avg_fill_price", "fee", "quantity", "quantity_source", "fill_edge",
+  "attempts", "last_error", "raw",
+];
+
+function liveVal(k, v) {
+  if (v === undefined) return null;
+  if (k === "raw" && v != null) return JSON.stringify(v).slice(0, 8000);
+  if (k === "decided_at" && typeof v === "number") return new Date(v).toISOString();
+  return v;
+}
+
+export async function insertFvLiveOrder(rec) {
+  const cols = LIVE_ORDER_COLS.filter(c => rec[c] !== undefined);
+  const ph = cols.map((c, i) => `$${i + 1}${c === "raw" ? "::jsonb" : ""}`);
+  await getPool().query(
+    `INSERT INTO fv_live_orders (${cols.join(",")}) VALUES (${ph.join(",")})
+     ON CONFLICT (trade_id) DO NOTHING`,
+    cols.map(c => liveVal(c, rec[c])));
+}
+
+export async function updateFvLiveOrder(tradeId, fields) {
+  const keys = Object.keys(fields).filter(k => LIVE_ORDER_COLS.includes(k) && k !== "trade_id" && fields[k] !== undefined);
+  if (!keys.length) return;
+  const set = keys.map((k, i) => `${k}=$${i + 1}${k === "raw" ? "::jsonb" : ""}`).join(", ");
+  await getPool().query(
+    `UPDATE fv_live_orders SET ${set}, updated_at=NOW() WHERE trade_id=$${keys.length + 1}`,
+    [...keys.map(k => liveVal(k, fields[k])), tradeId]);
+}
+
+export async function getLiveOrdersToReconcile(limit = 20) {
+  const r = await getPool().query(`
+    SELECT o.*, t.status AS trade_status, u.bayse_pub_key, u.bayse_sec_key
+    FROM fv_live_orders o
+    JOIN trades t ON t.id = o.trade_id
+    JOIN users  u ON u.chat_id = t.chat_id
+    WHERE o.order_status = ANY($1::text[])
+      AND t.status IN ('pending','open')
+    ORDER BY o.created_at ASC
+    LIMIT $2
+  `, [LIVE_OPEN_ORDER_STATES, limit]);
+  return r.rows;
 }
 
 export async function getPnL(chatId, mode = "live") {

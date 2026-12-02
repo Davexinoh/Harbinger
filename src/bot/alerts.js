@@ -17,7 +17,7 @@ export async function sendTradeExecuted(chatId, { title, direction, amount, outc
   const head  = paper
     ? `📝 HARBINGER  //  paper trade (no real money)`
     : `✅ HARBINGER  //  trade executed`;
-  const extra = paper
+  const extra = paper || fillPrice != null
     ? `Price        ${fillPrice != null ? (fillPrice * 100).toFixed(1) + "¢" : "—"}\n` +
       `Fee          ₦${fee != null ? Number(fee).toFixed(2) : "—"}\n`
     : "";

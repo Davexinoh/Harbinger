@@ -362,7 +362,7 @@ test("top of book under the minimum order: trade skipped, market freed", async (
   assert.equal(calls.final.length, 0);
 });
 
-test("fair value never goes live, even with TRADING_MODE=live and /golive", async () => {
+test("fair value never goes live without FV_LIVE=on, even with TRADING_MODE=live and /golive", async () => {
   const m = await fvEvaluation();
   const { deps, calls } = execDeps({ TRADING_MODE: "live" });
   await assert.rejects(executeTrade(user({ trading_mode: "live" }), m, {}, deps), e => e.blocked && /paper-only/.test(e.message));

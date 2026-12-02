@@ -4,6 +4,7 @@ import { decrypt }          from "../utils/encryption.js";
 import { sendTradeSettled } from "../bot/alerts.js";
 import { computePnl }       from "./pnl.js";
 import { isLeader }         from "./leader.js";
+import { reconcileLiveOrders, checkLiveBreaches } from "./liveExec.js";
 
 let timer = null;
 
@@ -52,6 +53,11 @@ export function stopResolver() {
 async function resolve() {
   try {
     if (!isLeader()) return;
+
+    // Live orders whose fill wasn't final when they came back (timeout,
+    // unpriced, resting, partial). Runs whatever TRADING_MODE is now.
+    await reconcileLiveOrders().catch(err => console.error("[Resolver] live reconcile:", err.message));
+
     const trades = await getOpenTrades();
     if (!trades.length) return;
 
@@ -109,6 +115,10 @@ async function resolve() {
       } catch (err) {
         console.error(`[Resolver] Trade ${trade.id}:`, err.message);
       }
+    }
+    // A settled live loss may have crossed LIVE_DAILY_LOSS_CAP_NGN.
+    if (trades.some(t => t.mode === "live")) {
+      await checkLiveBreaches().catch(err => console.error("[Resolver] live breach check:", err.message));
     }
   } catch (err) {
     console.error("[Resolver] Error:", err.message);
