@@ -3,8 +3,11 @@ import { validateKeys }     from "../bayse/client.js";
 import { runAllSignals }    from "../signals/index.js";
 import {
   upsertUser, getUser, updateUser,
-  getRecentTrades, getPnL,
+  getRecentTrades, getPnL, getSettledPaperTrades, getFvReportData,
 } from "../db/database.js";
+import { summarizeEdge, formatEdgeReport } from "../engine/edgeReport.js";
+import { summarizeFairValue, formatFairValueReport } from "../engine/fvReport.js";
+import { strategyConfig } from "../engine/strategy.js";
 import { getEngineStatus }  from "../engine/engineLoop.js";
 import { isHalted, setHalted, isAdmin } from "../engine/killSwitch.js";
 import { riskConfig }       from "../engine/riskGuard.js";
@@ -480,6 +483,35 @@ export function registerCommands(bot) {
       ? `Database switch cleared, but KILL_SWITCH is set in the environment.\nTrading stays halted until it's removed.`
       : `HARBINGER  //  resumed\n\nKill switch OFF. Users with the engine on will trade again.`
     );
+  });
+
+  // /edge — operator only. Hit-rate, break-even, edge at entry and realised
+  // EV per ₦100 for settled paper trades, by market type.
+  bot.onText(/^\/edge\b/, async msg => {
+    if (!isAdmin(msg.chat.id)) return;
+    try {
+      const rows = await getSettledPaperTrades();
+      const text = formatEdgeReport(summarizeEdge(rows));
+      return bot.sendMessage(msg.chat.id, text.slice(0, 4000));
+    } catch (err) {
+      return bot.sendMessage(msg.chat.id, `Edge report failed: ${err.message}`);
+    }
+  });
+
+  // /fairvalue [days] — operator only. Fill-realism log + calibration for the
+  // fair-value strategy: edge after fee by time to expiry, how often it beats
+  // the fee, size resting at the ask, complement arbs, paper P&L, calibration.
+  bot.onText(/^\/fairvalue\b(?:@\w+)?\s*(\d+)?/, async (msg, m) => {
+    if (!isAdmin(msg.chat.id)) return;
+    try {
+      const days = Math.min(Math.max(parseInt(m?.[1], 10) || 7, 1), 30);
+      const { minEdge } = strategyConfig();
+      const data = await getFvReportData(days);
+      const text = formatFairValueReport(summarizeFairValue(data, { minEdge }), { days, minEdge });
+      return bot.sendMessage(msg.chat.id, text.slice(0, 4000));
+    } catch (err) {
+      return bot.sendMessage(msg.chat.id, `Fair-value report failed: ${err.message}`);
+    }
   });
 
   // /cancel

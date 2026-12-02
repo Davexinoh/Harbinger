@@ -6,6 +6,8 @@ import { isLeader }                  from "./leader.js";
 import { isHalted }                  from "./killSwitch.js";
 import { decrypt }                   from "../utils/encryption.js";
 import { sendTradeExecuted, sendTradeFailed } from "../bot/alerts.js";
+import { legacyCompositeEnabled, fairValueEnabled } from "./strategy.js";
+import { runFairValueTick, settleFvOutcomes, maybePrune } from "./fairValueEngine.js";
 
 const TICK_MS = 60_000;
 export const MIN_TRADE_GAP_MS = 5 * 60 * 1000;
@@ -22,7 +24,10 @@ const locks = new Map();
 export function startEngine() {
   if (running) return;
   running = true;
-  console.log("[Engine] Started — tick every 60s");
+  console.log(
+    `[Engine] Started — tick every 60s | fair value ${fairValueEnabled() ? "ON" : "off"} | ` +
+    `PR 4 composite ${legacyCompositeEnabled() ? "ON" : "off"}`
+  );
   tick();
   timer = setInterval(tick, TICK_MS);
 }
@@ -43,17 +48,36 @@ async function tick() {
 
     const users = await getActiveUsers();
     activeCount = users.length;
+
+    // Bayse market data and books are public; a key is sent when there is one.
+    const pubKey = users.length ? decrypt(users[0].bayse_pub_key)?.trim() : undefined;
+
+    // Fair value: priced and logged once per tick for every eligible market,
+    // whatever any user does with it, and even with no active user, so the
+    // fill-realism and calibration record keeps growing.
+    let fvDecisions = [];
+    if (fairValueEnabled()) {
+      try {
+        ({ decisions: fvDecisions } = await runFairValueTick(pubKey));
+      } catch (err) {
+        console.error("[Engine] Fair-value tick failed:", err.message);
+      }
+      settleFvOutcomes(pubKey).catch(err => console.error("[Engine] FV settle failed:", err.message));
+      maybePrune().catch(() => {});
+    }
+
     if (!users.length) return;
 
-    const pubKey  = decrypt(users[0].bayse_pub_key)?.trim();
-    const signals = await runAllSignals(pubKey);
-
-    console.log(`[Engine] composite=${signals.composite.toFixed(3)} | ${users.length} active users`);
+    let signals = null;
+    if (legacyCompositeEnabled()) {
+      signals = await runAllSignals(pubKey);
+      console.log(`[Engine] composite=${signals.composite.toFixed(3)} | ${users.length} active users`);
+    }
 
     for (const user of users) {
       if (locks.get(user.chat_id)) continue;
       locks.set(user.chat_id, true);
-      processUser(user, signals, pubKey)
+      processUser(user, signals, pubKey, fvDecisions)
         .finally(() => locks.delete(user.chat_id));
     }
   } catch (err) {
@@ -61,24 +85,41 @@ async function tick() {
   }
 }
 
-async function processUser(user, signals, pubKey) {
+// Pure: the fair-value decision this user may take, or null. Decisions arrive
+// sorted by edge; crypto markets only, so a user who picked another category
+// is left alone.
+export function pickFairValue(decisions, { preferred = null, excluded = new Set() } = {}) {
+  if (preferred && preferred !== "crypto") return null;
+  return decisions.find(x => !excluded.has(x.event.id)) || null;
+}
+
+async function processUser(user, signals, pubKey, fvDecisions = []) {
+  let composite = signals?.composite ?? 0.5;
   try {
     const fresh = await getUser(user.chat_id);
     if (!fresh?.engine_active) return;
-
-    const threshold = parseFloat(fresh.threshold) || 0.5;
-    if (signals.composite < threshold) return;
 
     const excluded  = await getOpenEventIds(fresh.chat_id);
     const preferred = fresh.preferred_category && fresh.preferred_category !== "all"
       ? fresh.preferred_category
       : null;
 
-    const match = await findMarket(pubKey, preferred, excluded, true, signals.direction);
+    let match = null;
+    const fv = pickFairValue(fvDecisions, { preferred, excluded });
+    if (fv) {
+      match = { ...fv, direction: fv.evaluation.direction, edge: fv.evaluation.edge };
+    } else if (signals) {
+      // PR 4 composite (LEGACY_COMPOSITE=on). The threshold is checked per
+      // market inside findMarket, against two-sided conviction.
+      const threshold = parseFloat(fresh.threshold) || 0.5;
+      match = await findMarket(pubKey, preferred, excluded, true, signals, { threshold });
+    }
     if (!match) {
       console.log(`[Engine] ${user.chat_id} — no market (category: ${preferred || "all"})`);
       return;
     }
+    const isFV = match.evaluation?.model === "fairvalue";
+    composite = isFV ? match.evaluation.modelProb : composite;
 
     // Atomic, persisted cooldown. Claimed before the trade so a failing trade
     // still waits out the gap instead of hammering Bayse.
@@ -87,17 +128,20 @@ async function processUser(user, signals, pubKey) {
       return;
     }
 
-    const result = await executeTrade(fresh, match, signals);
+    const result = await executeTrade(fresh, match, signals || {});
 
     await sendTradeExecuted(fresh.chat_id, {
-      title:        match.event.title,
+      title:        (isFV ? "FAIR VALUE: " : "") + match.event.title,
       direction:    result.direction,
       amount:       result.amount,
       outcomeLabel: result.outcomeLabel,
-      composite:    signals.composite,
+      composite:    isFV ? undefined : match.evaluation.composite,
+      edge:         result.edge,
+      modelProb:    result.modelProb,
       mode:         result.mode,
       fee:          result.fee,
       fillPrice:    result.fillPrice,
+      shortfall:    result.shortfall,
     });
 
   } catch (err) {
@@ -107,7 +151,7 @@ async function processUser(user, signals, pubKey) {
     }
     console.error(`[Engine] ${user.chat_id} failed:`, err.message);
     await sendTradeFailed(user.chat_id, {
-      composite: signals.composite,
+      composite,
       error:     err.message,
     }).catch(() => {});
   }

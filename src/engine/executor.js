@@ -6,6 +6,8 @@ import {
 import { effectiveMode, MODE_PAPER } from "./tradingMode.js";
 import { evaluateRisk, riskConfig, ngnWallet } from "./riskGuard.js";
 import { isHalted } from "./killSwitch.js";
+import { strategyConfig, quoteFeePerShare, computeEdge, componentRecord } from "./strategy.js";
+import { simulateTopOfBookFill } from "./fairValue.js";
 
 // Thrown when a guard declines a trade. Callers treat it as a skip, not a failure.
 export class TradeBlocked extends Error {
@@ -58,18 +60,39 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
   if (!pubKey || !secKey) throw new Error("Missing keys");
 
   const { event, market } = match;
+  const ev = match.evaluation;
+  // Every trade must come through strategy.evaluateMarket. No evaluation means
+  // nobody checked the market is predictable or that the edge clears fees.
+  if (!ev?.ok || !Number.isFinite(ev.modelProb) || !Number.isFinite(ev.edge)) {
+    throw new TradeBlocked("No strategy evaluation with positive edge — not trading");
+  }
+  const cfg = strategyConfig(d.env);
+  if (!(ev.edge > cfg.minEdge)) {
+    throw new TradeBlocked(`Edge ${ev.edge.toFixed(3)} ≤ MIN_EDGE ${cfg.minEdge}`);
+  }
+
+  const isFV = ev.model === "fairvalue";
+  // Fair-value trades are paper-only until live execution is built and the
+  // paper record justifies it. This holds even with TRADING_MODE=live and a
+  // user who ran /golive.
+  if (isFV && effectiveMode(user, d.env) !== MODE_PAPER) {
+    throw new TradeBlocked("Fair-value strategy is paper-only; live execution is not built");
+  }
+
   const dedupeKey = `${user.chat_id}:${event.id}:${market.id}`;
   if (inFlight.has(dedupeKey)) throw new Error("Already in flight");
   inFlight.add(dedupeKey);
 
   try {
     // Use direction from scorer edge analysis — not raw signal direction
-    const direction = match.direction || (signals.direction === "UP" ? "YES" : "NO");
+    const direction = ev.direction;
 
     const { outcomeId, outcomeLabel } = resolveOutcomeId(market, direction);
     if (!outcomeId) throw new Error(`Cannot resolve outcomeId for ${direction}`);
 
-    const amount = sizeTrade(user, signals.composite);
+    // Sized on two-sided conviction (0.5 + |composite − 0.5|), not raw
+    // bullishness, so a bearish trade is sized like a bullish one.
+    const amount = sizeTrade(user, ev.conviction ?? signals.composite);
     const mode   = effectiveMode(user, d.env);
 
     // ── Guards: kill switch, daily-loss cap, balance cap ──
@@ -92,12 +115,20 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
       market_id:     market.id,
       event_title:   event.title,
       outcome_label: outcomeLabel || direction,
-      signal_source: signals.btc15m?.label || "composite",
+      signal_source: ev.signalSource || signals?.btc15m?.label || "composite",
       side:          "BUY",
       outcome:       direction,
       outcome_id:    String(outcomeId),
       amount,
       mode,
+      model_prob:          ev.modelProb,
+      entry_price:         ev.price,
+      entry_fee_per_share: ev.feePerShare,
+      edge:                ev.edge,
+      edge_fee_source:     ev.feeSource || "default",
+      market_type:         ev.marketType,
+      signal_components:   isFV ? fvRecord(ev) : componentRecord(ev, signals),
+      strategy:            isFV ? "fairvalue" : null,
     });
     if (tradeId == null) throw new TradeBlocked("Already holding a position in this market");
 
@@ -117,7 +148,38 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
     let trade;
     let result;
 
-    if (mode === MODE_PAPER) {
+    if (mode === MODE_PAPER && isFV) {
+      // Simulated against the book the decision saw: fills at the best ask
+      // only, capped at the size resting there. No quote call, no book walk.
+      const fill = simulateTopOfBookFill({
+        stake: amount, ask: ev.price, askSize: ev.askSize, feeRate: ev.feeRate,
+        feePct: cfg.feePct, payout: ev.payout || 100, minOrder: ev.minOrder || 100,
+      });
+      if (!fill.ok) {
+        const why = `Paper: ${fill.reason} (wanted ₦${amount})`;
+        await d.failTrade(tradeId, "skipped", why).catch(() => {});
+        throw new TradeBlocked(why);
+      }
+      const fillEdge = computeEdge(ev.modelProb, fill.price, fill.feePerShare);
+      result = { paper: true, simulated: "top_of_book", fill };
+      trade = {
+        mode:                MODE_PAPER,
+        amount:              fill.filled,
+        fill_price:          fill.price,
+        quantity:            fill.quantity,
+        fee:                 fill.fee,
+        payout_per_share:    fill.payout,
+        bayse_order_id:      null,
+        entry_price:         fill.price,
+        entry_fee_per_share: fill.feePerShare,
+        edge:                fillEdge,
+        edge_fee_source:     "book",
+        fill_shortfall:      fill.shortfall,
+      };
+      if (fill.shortfall > 0) {
+        console.log(`[Executor] PAPER ${user.chat_id} — top of book held ₦${fill.filled} of ₦${amount} (shortfall ₦${fill.shortfall})`);
+      }
+    } else if (mode === MODE_PAPER) {
       try {
         // Same request shape as the order, minus `type`. Quote is read-only.
         const quote = await d.getQuote(pubKey, event.id, market.id, {
@@ -139,6 +201,19 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
           console.log(`[Executor] PAPER ${user.chat_id} — quote is a partial fill`);
         }
 
+        // Re-check the edge on the real quote: actual price after slippage
+        // and Bayse's actual fee. The screen used the displayed price and
+        // FEE_PCT; this is the number that decides.
+        const feePS = quoteFeePerShare(quote);
+        if (feePS == null) throw new Error("Paper: quote returned no usable fee");
+        const quoteEdge = computeEdge(ev.modelProb, price, feePS);
+        if (!(quoteEdge > cfg.minEdge)) {
+          const why = `Edge on quote ${quoteEdge.toFixed(3)} ≤ MIN_EDGE ${cfg.minEdge} ` +
+                      `(p=${ev.modelProb.toFixed(3)} price=${price.toFixed(4)} fee=${feePS.toFixed(4)})`;
+          await d.failTrade(tradeId, "skipped", why).catch(() => {});
+          throw new TradeBlocked(why);
+        }
+
         result = { paper: true, quote };
         trade = {
           mode:             MODE_PAPER,
@@ -149,10 +224,14 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
           // Winning share pays 1 unit of the base currency: ₦100 for NGN.
           payout_per_share: parseFloat(quote.currencyBaseMultiplier) || 100,
           bayse_order_id:   null,
+          entry_price:         price,
+          entry_fee_per_share: feePS,
+          edge:                quoteEdge,
+          edge_fee_source:     "quote",
         };
       } catch (err) {
         // Paper never touches money, so any failure simply frees the market.
-        await d.failTrade(tradeId, "error", err.message).catch(() => {});
+        if (!err?.blocked) await d.failTrade(tradeId, "error", err.message).catch(() => {});
         throw err;
       }
     } else {
@@ -202,15 +281,33 @@ export async function executeTrade(user, match, signals, deps = defaultDeps) {
     return {
       tradeId,
       result,
+      edge:         trade.edge ?? ev.edge,
+      modelProb:    ev.modelProb,
       amount:       trade.amount,
       direction,
       outcomeLabel: outcomeLabel || direction,
       mode:         trade.mode,
       fee:          trade.fee,
       fillPrice:    trade.fill_price,
+      shortfall:    trade.fill_shortfall ?? 0,
     };
 
   } finally {
     inFlight.delete(dedupeKey);
   }
+}
+
+// What a fair-value trade believed at entry (signal_components JSONB).
+export function fvRecord(ev) {
+  const r = (v, d = 6) => (Number.isFinite(v) ? Math.round(v * 10 ** d) / 10 ** d : null);
+  return {
+    model:      "fairvalue",
+    spot:       ev.spot, strike: ev.strike, strike_source: ev.strikeSource,
+    anchor:     ev.anchor, basis_bps: r(ev.basisBps, 2),
+    sigma:      r(ev.sigma, 5), tte_sec: r(ev.tteSec, 1),
+    p_up:       r(ev.pUp, 5), p_up_raw: r(ev.pUpRaw, 5),
+    edge_up:    r(ev.edgeUp, 5), edge_down: r(ev.edgeDown, 5),
+    ask:        ev.price, ask_size: ev.askSize, fee_rate: ev.feeRate,
+    arb:        !!ev.arb,
+  };
 }
