@@ -88,6 +88,26 @@ export function strategyConfig(env = process.env) {
 
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
+function flag(v, fallback) {
+  const s = String(v ?? "").trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(s))  return true;
+  if (["0", "false", "no", "off"].includes(s)) return false;
+  return fallback;
+}
+
+// PR 5: crypto up/down markets are priced by the fair-value model
+// (fairValue.js). The PR 4 signal composite (this file's evaluateMarket, the
+// engine's findMarket path and the BTC sniper) runs only with
+// LEGACY_COMPOSITE=on. Off by default.
+export function legacyCompositeEnabled(env = process.env) {
+  return flag(env.LEGACY_COMPOSITE, false);
+}
+
+// Fair-value engine on unless FAIR_VALUE=off.
+export function fairValueEnabled(env = process.env) {
+  return flag(env.FAIR_VALUE, true);
+}
+
 // ─── Market classification ───────────────────────────────────────────────────
 
 function horizonOf(title) {

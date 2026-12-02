@@ -32,8 +32,9 @@ export async function signedRequest(pubKey, secKey, method, path, body = null) {
 }
 
 export async function readRequest(pubKey, path) {
+  // Public market data needs no key; only send one when there is one.
   const res = await fetch(`${BASE}${path}`, {
-    headers: { "X-Public-Key": pubKey },
+    headers: pubKey ? { "X-Public-Key": pubKey } : {},
   });
   const text = await res.text();
   if (!res.ok) throw new Error(`Bayse ${res.status}: ${text}`);
@@ -49,6 +50,23 @@ export async function getEvents(pubKey, { status = "open", category, size = 50, 
 
 export async function getEventById(pubKey, eventId) {
   return readRequest(pubKey, `/v1/pm/events/${eventId}`);
+}
+
+// Public order books (CLOB only), one entry per outcome. No auth.
+// GET /v1/pm/books?outcomeId[]=…&outcomeId[]=…&depth=…&currency=NGN|USD
+// Each entry: { marketId, outcomeId, timestamp, bids[], asks[] (price,
+// quantity in shares, total), lastTradedPrice, lastTradedSide }. NGN and USD
+// are separate books with different depth.
+export async function getBooks(outcomeIds, { depth = 3, currency = "NGN" } = {}, fetchImpl = fetch) {
+  const q = new URLSearchParams();
+  for (const id of outcomeIds) q.append("outcomeId[]", String(id));
+  q.set("depth", String(depth));
+  q.set("currency", currency);
+  const res  = await fetchImpl(`${BASE}/v1/pm/books?${q}`);
+  const text = await res.text();
+  if (!res.ok) throw new Error(`Bayse books ${res.status}: ${text.slice(0, 200)}`);
+  const data = JSON.parse(text);
+  return Array.isArray(data) ? data : [];
 }
 
 export async function placeOrder(pubKey, secKey, eventId, marketId, body) {

@@ -10,7 +10,7 @@ export async function sendAlert(chatId, text) {
   }
 }
 
-export async function sendTradeExecuted(chatId, { title, direction, amount, outcomeLabel, composite, mode, fee, fillPrice, edge, modelProb }) {
+export async function sendTradeExecuted(chatId, { title, direction, amount, outcomeLabel, composite, mode, fee, fillPrice, edge, modelProb, shortfall }) {
   if (!bot) return;
   const dir   = direction === "YES" ? "↑ YES" : "↓ NO";
   const paper = mode === "paper";
@@ -30,7 +30,8 @@ export async function sendTradeExecuted(chatId, { title, direction, amount, outc
       `Fill         ${outcomeLabel || direction}\n` +
       `Amount       ₦${amount}\n` +
       extra + `\n` +
-      `Composite    ${(composite * 100).toFixed(0)}%\n` +
+      (Number.isFinite(composite) ? `Composite    ${(composite * 100).toFixed(0)}%\n` : "") +
+      (shortfall > 0 ? `Top of book  ₦${Number(shortfall).toFixed(2)} short of the planned size\n` : "") +
       (Number.isFinite(modelProb) ? `Model p      ${(modelProb * 100).toFixed(1)}%\n` : "") +
       (Number.isFinite(edge) ? `Edge         ${(edge * 100).toFixed(1)}pp after fee\n` : "") +
       `\n━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
